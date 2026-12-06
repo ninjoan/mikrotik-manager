@@ -9,7 +9,7 @@ x-logging: &default-logging
 
 services:
   nginx:
-    image: ghcr.io/2gt-media-group-llc/mikrotik-manager-nginx:${MTM_TAG:-latest}
+    image: ghcr.io/ninjoan/mikrotik-manager-nginx:${MTM_TAG:-latest}
     ports:
       # BIND_ADDRESS: one host address only; see docs/configuration.md#network-exposure.
       - "${BIND_ADDRESS:+${BIND_ADDRESS}:}${HTTP_PORT:-80}:80"
@@ -50,7 +50,7 @@ services:
       - app-network
 
   backend:
-    image: ghcr.io/2gt-media-group-llc/mikrotik-manager-backend:${MTM_TAG:-latest}
+    image: ghcr.io/ninjoan/mikrotik-manager-backend:${MTM_TAG:-latest}
     environment: &backend-environment
       NODE_ENV: production
       TZ: ${TZ:-UTC}
@@ -118,7 +118,7 @@ services:
 
   # Extra poll workers, off by default: docker compose --profile workers up -d --scale poller=3 (docs/scaling.md)
   poller:
-    image: ghcr.io/2gt-media-group-llc/mikrotik-manager-backend:${MTM_TAG:-latest}
+    image: ghcr.io/ninjoan/mikrotik-manager-backend:${MTM_TAG:-latest}
     profiles: ["workers"]
     environment:
       <<: *backend-environment

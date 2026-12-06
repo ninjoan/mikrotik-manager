@@ -27,7 +27,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SOURCE = join(root, 'docker-compose.yml');
 const TARGET = join(root, 'docker-compose.ghcr.yml');
 
-const REGISTRY = 'ghcr.io/2gt-media-group-llc';
+const REGISTRY = 'ghcr.io/ninjoan';
 
 /** The only intentional differences between the two files. */
 const IMAGE_SWAPS = [
