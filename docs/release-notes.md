@@ -3,6 +3,48 @@
 1.2 is in beta on the `dev` branch and the `:beta` images
 ([release channels](configuration.md#release-channels)). For stable, stay on 1.1 below.
 
+## 1.2.0-beta.22
+
+- **Fields you can't change look it.** A locked or disabled field had the same fill as one you
+  can type in, so the SSO fields set by `OIDC_*` variables looked editable. It now has no fill, a
+  dashed edge and muted text, everywhere in the app; a disabled secondary button fades too and
+  no longer lights up on hover.
+- A Postgres test's clean-up ran past Jest's 5-second default on slower machines (seen on WSL2
+  in [#566](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/566)); it gets the same
+  limit as the other Postgres suites.
+
+## 1.2.0-beta.21
+
+- **Site Wi-Fi leaves another MikroTik Manager's SSIDs alone.** With two installs reaching the
+  same access points, one's **Apply** took the other's SSIDs for its own deleted networks and
+  removed them. The comment on an SSID now carries a mark of the install that made it
+  (`mtm-site-wifi:<install>:<id>`), and each install changes, takes over and removes only its own.
+  The same SSID run by another install shows **can't** rather than being taken over or doubled.
+  SSIDs tagged by earlier betas are claimed when their number is one of the site's networks, and
+  their comment is brought up to date on the next apply; others are left alone with a note.
+  Apply once in the install that owns the SSIDs to stamp them.
+  [Details](site-wifi.md#more-than-one-mikrotik-manager).
+- **Topology: network gear only.** **Display → Discovered neighbours → Network gear only** leaves
+  out the computers, servers, phones, printers and UPSes discovery found over LLDP or CDP, with
+  their links, so the map shows switches, routers, access points and modems. One you've linked
+  by hand stays; one you've given a type follows it. [Details](topology.md#network-gear-only).
+- **Topology: computers that claim more.** A neighbour RouterOS reports as `station-only` is
+  labelled a computer, though some PCs and UPS cards announce bridge, access point and router
+  too, and a Mac (platform Darwin) is a computer though it advertises bridge and access point.
+  They showed as access points or switches.
+
+## 1.2.0-beta.20
+
+- **SSO settings from the environment.** Each SSO setting can come from an `OIDC_*` variable on
+  the backend (`OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` or
+  `OIDC_CLIENT_SECRET_FILE`, `OIDC_GROUP_ROLE_MAP` and so on), so the setup can live in Git. A set
+  variable wins over the UI every time, and its field is locked on the settings page; the secret
+  is never written to the database. Invalid values stop the backend at start. With
+  `PASSWORD_LOGIN=false`, a new install can be SSO-only from its first start. From
+  [@ninjoan](https://github.com/ninjoan) ([#508](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/508),
+  [#566](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/566)).
+  [Details](sso-oidc.md#settings-from-the-environment).
+
 ## 1.2.0-beta.19
 
 - **IS-IS.** IS-IS adjacencies are listed with BGP and OSPF on **Network Services → Routing**,
