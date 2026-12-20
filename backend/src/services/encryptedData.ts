@@ -35,6 +35,9 @@ const COLUMNS: Array<{ table: string; id: string; column: string; label: string 
   { table: 'client_ip_sources', id: 'id', column: 'community_encrypted', label: 'Client IP source SNMP communities' },
   { table: 'client_ip_sources', id: 'id', column: 'v3_auth_key_encrypted', label: 'Client IP source SNMPv3 keys' },
   { table: 'client_ip_sources', id: 'id', column: 'v3_priv_key_encrypted', label: 'Client IP source SNMPv3 privacy keys' },
+  { table: 'client_ip_sources', id: 'id', column: 'api_key_encrypted', label: 'Firewall API keys' },
+  { table: 'client_ip_sources', id: 'id', column: 'api_secret_encrypted', label: 'Firewall API secrets and passwords' },
+  { table: 'unifi_consoles', id: 'id', column: 'key_encrypted', label: 'UniFi console API keys' },
   { table: 'credential_presets', id: 'id', column: 'api_password_encrypted', label: 'Credential preset API passwords' },
   { table: 'credential_presets', id: 'id', column: 'ssh_password_encrypted', label: 'Credential preset SSH passwords' },
   { table: 'device_ssh_keys', id: 'device_id', column: 'private_key_encrypted', label: 'Device SSH private keys' },
@@ -42,6 +45,7 @@ const COLUMNS: Array<{ table: string; id: string; column: string; label: string 
   { table: 'jump_hosts', id: 'id', column: 'password_encrypted', label: 'Jump host passwords' },
   { table: 'jump_hosts', id: 'id', column: 'private_key_encrypted', label: 'Jump host private keys' },
   { table: 'jump_hosts', id: 'id', column: 'passphrase_encrypted', label: 'Jump host key passphrases' },
+  { table: 'backup_binary_settings', id: 'id', column: 'password_encrypted', label: 'Binary backup password' },
 ];
 
 const OIDC_KEY = 'oidc_config';

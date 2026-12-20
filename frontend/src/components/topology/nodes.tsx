@@ -6,8 +6,11 @@ import {
   RadioTower,
 } from 'lucide-react';
 import clsx from 'clsx';
-import type { TopologyDevice, ExternalTopologyNode, TopologyNode, TopologyClient } from '../../types';
+import type { TopologyDevice, ExternalTopologyNode, TopologyNode, TopologyClient, GatewayWan } from '../../types';
 import { capsLabel, neighbourType } from '../../utils/neighbourType';
+import { shortAddress } from '../../utils/deviceAddress';
+import { ROLE_KIND, roleLabel } from '../../utils/snmpDevices';
+import type { SnmpRole } from '../../services/api';
 
 /** The node cards on the topology map (#147). */
 
@@ -18,6 +21,10 @@ export const statusColor: Record<string, string> = {
   offline: '#ef4444',
   unknown: '#94a3b8',
 };
+
+/** Characters of an address that fit a full card's width, and a compact tile's (#635). */
+const CARD_CHARS = 24;
+const TILE_CHARS = 21;
 
 const deviceIcon: Record<string, string> = {
   router: '⇌',
@@ -66,7 +73,7 @@ function Tile({ Icon, badge, dot, chip, name, sub, title, look, ring }: {
   sub?: string | null;
   title: string;
   look: 'device' | 'neighbour' | 'manual';
-  /** Border colour of a device tile: amber for the spanning-tree root. */
+  /** Border color of a device tile: amber for the spanning-tree root. */
   ring?: string;
 }) {
   const Badge = badge;
@@ -92,7 +99,7 @@ function Tile({ Icon, badge, dot, chip, name, sub, title, look, ring }: {
       </div>
       <div className={clsx('mt-1 text-[11px] font-semibold leading-tight [overflow-wrap:anywhere]',
         look === 'neighbour' ? 'text-gray-500 dark:text-slate-400' : 'text-gray-900 dark:text-white')}>{name}</div>
-      {sub && <div className="text-[10px] font-mono text-gray-400 dark:text-slate-500 truncate max-w-full">{sub}</div>}
+      {sub && <div className="text-[10px] font-mono text-gray-400 dark:text-slate-500 truncate max-w-full">{shortAddress(sub, TILE_CHARS)}</div>}
     </div>
   );
 }
@@ -169,7 +176,7 @@ function DeviceNode({ data }: { data: Record<string, unknown> }) {
         <span className="font-semibold min-w-0 leading-tight [overflow-wrap:anywhere] text-gray-900 dark:text-white" title={device.name}>{device.name}</span>
         {device.isRootBridge && <span title="Spanning-tree root bridge" className="ml-auto text-amber-500 font-bold">★</span>}
       </div>
-      <div className="font-mono text-gray-400 dark:text-slate-500">{device.ip_address}</div>
+      {device.ip_address && <div className="font-mono text-gray-400 dark:text-slate-500 truncate" title={device.ip_address}>{shortAddress(device.ip_address, CARD_CHARS)}</div>}
       {device.model && <div className="text-gray-400 dark:text-slate-500 truncate">{device.model}</div>}
       {device.orphan && <div className="mt-1 text-orange-400 dark:text-orange-500 text-[10px]">No known connections</div>}
       {device.stpNote && <div className="mt-1 text-amber-600 dark:text-amber-400 text-[10px] leading-snug">{device.stpNote}</div>}
@@ -178,18 +185,29 @@ function DeviceNode({ data }: { data: Record<string, unknown> }) {
 }
 
 function ExternalNode({ data }: { data: Record<string, unknown> }) {
-  const node = data as unknown as ExternalTopologyNode & { connectMode: boolean; overrideKind?: string | null; compact?: boolean };
-  // A type set by hand (#260) wins over what discovery says.
-  const cl = node.overrideKind ? kindInfo(node.overrideKind).label : neighbourType(node.caps, node.platform, node.description);
+  const node = data as unknown as ExternalTopologyNode & { connectMode: boolean; overrideKind?: string | null; compact?: boolean; snmp?: { ok: boolean; role: SnmpRole; unifiId?: number; quiet?: boolean } };
+  // A type set by hand (#260) wins over what discovery says; an SNMP device's role (#607) is its own label.
+  const cl = node.snmp && node.overrideKind === ROLE_KIND[node.snmp.role] ? roleLabel(node.snmp.role)
+    : node.overrideKind ? kindInfo(node.overrideKind).label : neighbourType(node.caps, node.platform, node.description);
   const gone = node.caps === 'gone';
+  // An SNMP device (#607) or a UniFi one (1.2): read, not managed; double-click opens its page.
+  const unifi = node.snmp?.unifiId != null;
+  const how = node.snmp
+    ? unifi
+      ? (node.snmp.ok ? 'From its UniFi console · double-click to open' : node.snmp.quiet ? 'Offline since its UniFi console was added (no alerts)' : 'Its UniFi console reports it offline')
+      : (node.snmp.ok ? 'Read over SNMP · double-click to open' : 'Read over SNMP, last read failed')
+    : gone ? 'No longer seen by discovery' : 'Seen by discovery, not managed';
+  // Up or down, as a managed device's dot: whether its last SNMP read worked.
+  const snmpDot = node.snmp ? statusColor[node.snmp.ok ? 'online' : node.snmp.quiet ? 'unknown' : 'offline'] : undefined;
   if (node.compact) {
     const Icon = node.overrideKind ? kindInfo(node.overrideKind).Icon : NEIGHBOUR_ICONS[cl] ?? Box;
     const title = [node.name + (cl ? ` (${cl})` : ''), node.address, node.platform, node.description?.slice(0, 120),
-      gone ? 'No longer seen by discovery' : 'Seen by discovery, not managed'].filter(Boolean).join('\n');
+      how].filter(Boolean).join('\n');
     return (
       <div>
         <Handles connectable={!!node.connectMode} />
-        <Tile Icon={Icon} chip={gone ? 'no longer seen' : 'not managed'} name={node.name} sub={node.address || null} title={title} look="neighbour" />
+        <Tile Icon={Icon} chip={node.snmp ? (unifi ? 'UniFi' : 'SNMP') : gone ? 'no longer seen' : 'not managed'} name={node.name} sub={node.address || null} title={title} look="neighbour"
+          dot={snmpDot} />
       </div>
     );
   }
@@ -198,11 +216,76 @@ function ExternalNode({ data }: { data: Record<string, unknown> }) {
       <Handles connectable={!!node.connectMode} />
       <div className="flex items-start gap-1.5 mb-1">
         <span className="text-base leading-none text-gray-400">◌</span>
+        {snmpDot && <span className="w-2 h-2 mt-1 rounded-full flex-shrink-0" style={{ background: snmpDot }} />}
         <span className="font-semibold min-w-0 leading-tight [overflow-wrap:anywhere] text-gray-600 dark:text-slate-300" title={node.name}>{node.name}{cl ? ` (${cl})` : ''}</span>
       </div>
-      {node.address && <div className="font-mono text-gray-400 dark:text-slate-500">{node.address}</div>}
+      {node.address && <div className="font-mono text-gray-400 dark:text-slate-500 truncate" title={node.address}>{shortAddress(node.address, CARD_CHARS)}</div>}
       {node.platform && <div className="text-gray-400 dark:text-slate-500 truncate" title={node.description || undefined}>{node.platform}</div>}
-      <div className="text-gray-400 dark:text-slate-500 mt-0.5">{gone ? 'No longer seen by discovery' : 'Seen by discovery, not managed'}</div>
+      <div className={node.snmp && !node.snmp.ok && !node.snmp.quiet ? 'text-red-500 mt-0.5' : 'text-gray-400 dark:text-slate-500 mt-0.5'}>{how}</div>
+    </div>
+  );
+}
+
+/** One WAN line: interface and public address, or "down". */
+const wanLine = (w: GatewayWan) => [w.iface, w.address || null, w.up === false ? 'down' : null].filter(Boolean).join(' · ');
+
+/** The ISPs behind a gateway's WANs, by name, once each. */
+const ispNames = (wan: GatewayWan[]) => [...new Set(wan.map((w) => w.isp?.org).filter((o): o is string => !!o))];
+
+/** A cloud outline, stretched to fill its box: the internet on the map. */
+function CloudShape({ stroke, dashed }: { stroke: string; dashed?: boolean }) {
+  return (
+    <svg className="absolute inset-0 w-full h-full overflow-visible" viewBox="0 0 200 120" preserveAspectRatio="none" aria-hidden="true">
+      <path
+        d="M50 119 C20 119 4 98 10 76 C14 60 28 52 42 54 C44 30 66 12 92 18 C106 4 136 4 150 26 C172 22 194 42 190 64 C200 78 196 119 164 119 Z"
+        className="fill-sky-50 dark:fill-sky-950/60" stroke={stroke} strokeWidth={2} strokeDasharray={dashed ? '6 4' : undefined}
+        vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/**
+ * The internet above a site's SNMP gateway, drawn as a cloud: the ISP that
+ * owns its WAN address, the WAN interfaces with that address, and whether
+ * they're up by the gateway's last read.
+ */
+function InternetNode({ data }: { data: Record<string, unknown> }) {
+  const node = data as unknown as { gateway: string; ok: boolean; wan: GatewayWan[]; compact?: boolean };
+  const viewOnly = useContext(ViewOnlyContext);
+  const down = node.wan.length > 0 && node.wan.every((w) => w.up === false);
+  const dot = !node.ok ? '#94a3b8' : down ? '#ef4444' : node.wan.some((w) => w.up) ? '#22c55e' : '#94a3b8';
+  const isps = ispNames(node.wan);
+  const title = [
+    `Internet, through ${node.gateway}`,
+    ...node.wan.map((w) => `WAN ${wanLine(w)}${w.isp?.org ? ` (${w.isp.org}${w.isp.asn ? `, AS${w.isp.asn}` : ''})` : ''}`),
+    node.wan.length ? null : 'The gateway reports no public address: behind an ISP modem or CGNAT',
+    node.ok ? null : 'The gateway’s last SNMP read failed',
+    viewOnly ? null : 'Double-click to open Gateways',
+  ].filter(Boolean).join('\n');
+  const stroke = down ? '#ef4444' : '#0ea5e9';
+  return (
+    <div className={clsx('relative flex flex-col items-center justify-center text-center select-none',
+      node.compact ? 'w-[136px] h-[84px] px-4 pt-4 pb-1' : 'w-[200px] h-[120px] px-6 pt-6 pb-2')} title={title}>
+      <CloudShape stroke={stroke} dashed={down} />
+      <Handles connectable={false} />
+      <div className="relative flex items-center gap-1">
+        <span className="w-2 h-2 rounded-full flex-shrink-0" style={{ background: dot }} />
+        <span className={clsx('font-semibold text-gray-900 dark:text-white', node.compact ? 'text-[11px]' : 'text-xs')}>Internet</span>
+      </div>
+      {isps.length > 0 && (
+        <div className={clsx('relative font-medium text-sky-700 dark:text-sky-300 leading-tight max-w-full truncate', node.compact ? 'text-[10px]' : 'text-[11px]')}>
+          {isps.join(' · ')}
+        </div>
+      )}
+      {!node.compact && node.wan.map((w) => (
+        <div key={`${w.iface}-${w.address}`} className={clsx('relative text-[10px] font-mono max-w-full truncate', w.up === false ? 'text-red-500' : 'text-gray-500 dark:text-slate-400')}>
+          {wanLine(w)}
+        </div>
+      ))}
+      {node.compact && node.wan[0]?.address && (
+        <div className="relative text-[10px] font-mono text-gray-500 dark:text-slate-400 max-w-full truncate">{node.wan[0].address}</div>
+      )}
+      {!node.wan.length && <div className="relative text-[10px] text-gray-500 dark:text-slate-400 truncate max-w-full">through {node.gateway}</div>}
     </div>
   );
 }
@@ -230,7 +313,7 @@ function ManualNode({ data }: { data: Record<string, unknown> }) {
         <Icon className="w-3.5 h-3.5 mt-px text-violet-500 flex-shrink-0" />
         <span className="font-semibold min-w-0 leading-tight [overflow-wrap:anywhere] text-gray-900 dark:text-white">{node.name}</span>
       </div>
-      {node.address && <div className="font-mono text-gray-400 dark:text-slate-500 truncate">{node.address}</div>}
+      {node.address && <div className="font-mono text-gray-400 dark:text-slate-500 truncate" title={node.address}>{shortAddress(node.address, CARD_CHARS)}</div>}
       <div className="text-violet-500/80 dark:text-violet-400/80">{label}</div>
       {node.orphan && <div className="mt-1 text-orange-400 text-[10px]">Not connected yet</div>}
     </div>
@@ -304,4 +387,4 @@ function ClientNode({ data }: { data: Record<string, unknown> }) {
 }
 
 
-export const nodeTypes = { device: DeviceNode, external: ExternalNode, manual: ManualNode, clientGroup: ClientGroupNode, client: ClientNode };
+export const nodeTypes = { device: DeviceNode, external: ExternalNode, manual: ManualNode, clientGroup: ClientGroupNode, client: ClientNode, internet: InternetNode };

@@ -147,7 +147,7 @@ While a revert may still fire, the device stays locked against other protected c
 
 ### Settings
 
-**Settings → General → Change Guard** has all three (admins only; before 0.48.0 they could only
+**Settings → Change Control → Change Guard** has all three (admins only; before 0.48.0 they could only
 be set through the API).
 
 | Setting | Default | Description |
@@ -366,7 +366,7 @@ The review is available on:
   address (192.168.33.0/24, 192.168.33.255/24) is refused, with a host address suggested.
   So is a route whose destination isn't an IPv4 address or prefix (10.100.32.256/24), or whose
   gateway reads as an address but isn't one.
-- **Routing:** routing rules, OSPF instances and areas, BGP connections, route filters, routing tables.
+- **Routing:** routing rules, OSPF instances, areas and area ranges, BGP connections, route filters, routing tables.
 - **Firewall:** filter and NAT rules, and address lists.
 - **Bandwidth queues.**
 - **DHCP:** servers, pools and static leases.
@@ -445,7 +445,7 @@ needs someone at the device: RouterOS asks for a button press or power-cycle to 
 | `config_health_enabled` | `true` | Runs the standing audit |
 | `config_health_interval_min` | `60` | Cadence per device — one read-only snapshot over the API |
 
-Both are under **Settings → General → Config Health**. Before 0.24.37 the scheduler never
+Both are under **Settings → Change Control → Config Health**. Before 0.24.37 the scheduler never
 read them, so the audit always ran hourly whatever they said.
 
 ### A note on false positives

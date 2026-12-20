@@ -1,7 +1,7 @@
 import { useDateTimeFormat } from '../hooks/useDateTimeFormat';
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
 } from 'recharts';
@@ -14,6 +14,8 @@ import { metricsApi, eventsApi, devicesApi, clientsApi, trafficApi, operationsAp
 import type { OpsAttentionItem, OpsCapacityRow, OpsActivityItem } from '../services/api';
 import TerminalModal from '../components/TerminalModal';
 import ProxyUsageCard from '../components/ProxyUsageCard';
+import DashboardCardLink from '../components/dashboard/DashboardCardLink';
+import { QuickMaintenanceControl } from '../components/layout/QuickMaintenance';
 import { useSocket } from '../hooks/useSocket';
 import { useCanWrite } from '../hooks/useCanWrite';
 import { useRowsHeight } from '../hooks/useRowsHeight';
@@ -31,6 +33,7 @@ import { filterDevices } from '../utils/devicePicker';
 import { commonPrefix, shortName, sortCapacity, loadColor, loadText, memText, memHint, capacityGrid, CAPACITY_NARROW_PX } from '../utils/capacityCard';
 import { useElementWidth } from '../hooks/useElementWidth';
 import { chartTooltip } from '../components/common/chartTooltip';
+import ResourceTrend from '../components/common/ResourceTrend';
 import { barLabel, barMinutes, clientBars, rangeMinutes } from '../utils/clientBars';
 
 // ─── Primitives ───────────────────────────────────────────────────────────────
@@ -76,41 +79,6 @@ function Sparkline({ data, w = 120, h = 24, color = 'var(--accent)', area = true
         <path d={areaD} fill={color} fillOpacity="0.12" stroke="none" />
       )}
       <path d={d} fill="none" stroke={color} strokeWidth="1.4" />
-    </svg>
-  );
-}
-
-/**
- * A device's CPU over 24 hours, 48 half-hour peaks on a fixed 0–100 scale (#368).
- * Gaps in polling break the line. The dashed line is the 75 % warning level,
- * the dot the day's peak.
- */
-function CpuTrend({ points = [], w = 96, h = 22 }: { points?: (number | null)[]; w?: number; h?: number }) {
-  const known = points.filter((v): v is number => v !== null);
-  if (points.length < 2 || known.length < 2) return <span style={{ display: 'block', width: w, height: h }} />;
-  const x = (i: number) => 1 + (i * (w - 2)) / (points.length - 1);
-  const y = (v: number) => h - 2 - (Math.min(100, v) / 100) * (h - 4);
-  let line = '';
-  let area = '';
-  let run: [number, number][] = [];
-  const close = () => {
-    if (run.length > 1) area += `M${x(run[0][0]).toFixed(1)},${h} ${run.map(([i, v]) => `L${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ')} L${x(run[run.length - 1][0]).toFixed(1)},${h}Z `;
-    run = [];
-  };
-  points.forEach((v, i) => {
-    if (v === null) { close(); return; }
-    line += `${run.length ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)} `;
-    run.push([i, v]);
-  });
-  close();
-  const peak = Math.max(...known);
-  const pk = points.indexOf(peak);
-  return (
-    <svg width={w} height={h} aria-hidden style={{ display: 'block' }}>
-      <line x1={0} x2={w} y1={y(75)} y2={y(75)} stroke="var(--warn)" strokeOpacity={0.35} strokeDasharray="2 2" />
-      <path d={area} fill="var(--accent)" fillOpacity={0.08} />
-      <path d={line} fill="none" stroke="var(--accent)" strokeOpacity={0.7} strokeWidth={1.3} />
-      <circle cx={x(pk)} cy={y(peak)} r={2} fill="var(--ink-3)" />
     </svg>
   );
 }
@@ -373,11 +341,11 @@ function SummaryView(props: Record<string, any>) {
     staleTime: 300_000,
   });
   // Off until settings have loaded (outside review U6): unknown used to count as on,
-  // so a Dark Site install fetched map tiles and geocoding before, or without, the setting.
+  // so a local-only install fetched map tiles and geocoding before, or without, the setting.
   const mapsEnabled = appSettings !== undefined && appSettings['maps_enabled'] !== false;
 
   const { summary, devices, wirelessCount, clientSparkline, clientsOverTime,
-    chartRange, setChartRange, topClients, topClientsError, usingNetflowTop, recentEvents, severities, toggleSeverity, navigate } = props;
+    chartRange, setChartRange, topClients, topClientsError, usingNetflowTop, recentEvents, severities, severityParam, toggleSeverity, navigate } = props;
   const formatBytes = (bytes: number) => {
     if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
     if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
@@ -427,9 +395,9 @@ function SummaryView(props: Record<string, any>) {
       <div className="grid gap-4 grid-cols-1 lg:grid-cols-[1.6fr_1fr]">
         {/* Clients chart: grows to the height of the Devices card beside it */}
         <div className="card flex flex-col" style={{ padding: '16px 18px' }}>
-          <div className="flex items-baseline justify-between mb-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2 mb-3">
             <div>
-              <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>Connected Clients</div>
+              <DashboardCardLink to="/clients" title="Connected Clients" />
               <div className="mono text-[11px]" style={{ color: 'var(--ink-3)' }}>last {chartRange} · {barLabel(slotMinutes)} peaks</div>
             </div>
             <div className="flex items-baseline gap-2">
@@ -496,15 +464,8 @@ function SummaryView(props: Record<string, any>) {
 
         {/* Compact devices list */}
         <div className="card" style={{ padding: '16px 18px' }}>
-          <div className="flex items-baseline justify-between mb-3">
-            <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>Devices</div>
-            <button
-              onClick={() => navigate('/devices')}
-              className="text-[11px] transition-colors"
-              style={{ color: 'var(--ink-3)' }}
-            >
-              Manage →
-            </button>
+          <div className="mb-3">
+            <DashboardCardLink to="/devices" title="Devices" />
           </div>
           {/* A large fleet gets the devices needing attention, not a page of
               names (#303). */}
@@ -554,7 +515,9 @@ function SummaryView(props: Record<string, any>) {
       <div className="grid gap-4 grid-cols-1 lg:grid-cols-[1fr_1.2fr_1fr]">
         {/* Device mix */}
         <div className="card" style={{ padding: '16px 18px' }}>
-          <div className="text-[13px] font-semibold mb-3" style={{ color: 'var(--ink)' }}>Mix</div>
+          <div className="mb-3">
+            <DashboardCardLink to="/devices" title="Mix" />
+          </div>
           <div className="space-y-[10px]">
             {Object.entries(typeConfig).map(([type, { label, color }]) => {
               const count = deviceTypeCounts[type] ?? 0;
@@ -577,8 +540,8 @@ function SummaryView(props: Record<string, any>) {
         {/* Top talkers — NetFlow-backed (same numbers as the Traffic page) when
             the collector has data; otherwise device-reported connection counters. */}
         <div className="card" style={{ padding: '16px 18px' }}>
-          <div className="flex items-baseline justify-between mb-3">
-            <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>Top Talkers</div>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2 mb-3">
+            <DashboardCardLink to="/traffic" title="Top Talkers" />
             <span
               className="mono text-[11px]"
               style={{ color: 'var(--ink-3)' }}
@@ -632,8 +595,8 @@ function SummaryView(props: Record<string, any>) {
 
         {/* Activity */}
         <div className="card" style={{ padding: '16px 18px' }}>
-          <div className="flex items-baseline justify-between mb-3">
-            <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>Activity</div>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2 mb-3">
+            <DashboardCardLink to={severityParam ? `/events?severity=${severityParam}` : '/events'} title="Activity" />
             <div className="flex items-center gap-2">
               {(['error', 'warning', 'info'] as const).map((sev) => (
                 <label key={sev} className="flex items-center gap-1 cursor-pointer select-none">
@@ -703,7 +666,7 @@ function SummaryView(props: Record<string, any>) {
         >
           <div className="flex items-center gap-2">
             <MapPin className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-            <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>Locations</span>
+            <DashboardCardLink to="/sites" title="Locations" />
           </div>
           <span className="mono text-[11px]" style={{ color: 'var(--ink-3)' }}>
             {(devices as Device[]).filter(d => d.effective_location?.lat != null).length} of {(devices as Device[]).length} mapped
@@ -768,7 +731,7 @@ function OperationsView({
   const hiddenRequests = activityAll.length - activity.length;
 
   // Platform update availability (checked against GitHub, cached server-side)
-  // Skipped outright in Dark Site Mode. The server would refuse to contact
+  // Skipped outright in Local-Only Mode. The server would refuse to contact
   // GitHub anyway; not asking at all keeps the dashboard from implying a check
   // happened.
   const { data: dashSettings } = useQuery({
@@ -949,6 +912,7 @@ function OperationsView({
             {actionMsg.text}
           </span>
         )}
+        <QuickMaintenanceControl />
       </div>
 
       {/* The devices a fleet action didn't reach, and why (#392). */}
@@ -1110,7 +1074,7 @@ function OperationsView({
         <div className="card" style={{ overflow: 'hidden' }} ref={capacityRef}>
           <div className="flex items-center gap-2 px-5 py-[14px]" style={{ borderBottom: '1px solid var(--line)' }}>
             <Cpu className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-            <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>Capacity &amp; Health</span>
+            <DashboardCardLink to="/devices" title="Capacity & Health" />
             <span className="mono text-[11px] ml-auto" style={{ color: 'var(--ink-3)' }}>busiest CPU first</span>
           </div>
           {sortedCapacity.length === 0 ? (
@@ -1141,7 +1105,7 @@ function OperationsView({
                   {!capacityNarrow && (
                     <button type="button" onClick={() => navigate(`/devices/${c.id}?tab=graphs&graph=cpu`)}
                       title={`CPU graph${c.cpu_peak_24h != null ? ` · 24h peak ${c.cpu_peak_24h}%` : ''}`} className="min-w-0">
-                      <CpuTrend points={c.cpu_series} />
+                      <ResourceTrend points={c.cpu_series} warningAt={75} />
                     </button>
                   )}
                   <button type="button" onClick={() => navigate(`/devices/${c.id}?tab=graphs&graph=cpu`)}
@@ -1172,10 +1136,9 @@ function OperationsView({
         </div>
 
         {/* Security posture rollup */}
-        <button
-          onClick={() => navigate('/security')}
-          // A button centres its content; stretched to the Capacity card's
-          // height, the posture would float mid-card (#368).
+        <Link
+          to="/security"
+          aria-labelledby="dashboard-security-title"
           className="card text-left transition-colors flex flex-col justify-start"
           style={{ overflow: 'hidden', padding: 0 }}
           onMouseEnter={(e) => (e.currentTarget.style.borderColor = 'var(--line-strong, var(--line))')}
@@ -1183,8 +1146,10 @@ function OperationsView({
         >
           <div className="flex items-center gap-2 px-5 py-[14px]" style={{ borderBottom: '1px solid var(--line)' }}>
             <Shield className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-            <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>Security Posture</span>
-            <ChevronRight className="w-4 h-4 ml-auto" style={{ color: 'var(--ink-3)' }} />
+            <h2 id="dashboard-security-title" className="inline-flex min-h-6 items-center gap-1 text-[13px] font-semibold text-ink">
+              Security Posture
+              <ChevronRight className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
+            </h2>
           </div>
           <div className="px-5 py-4">
             <div className="flex items-end gap-3 mb-3">
@@ -1211,7 +1176,7 @@ function OperationsView({
               </div>
             )}
           </div>
-        </button>
+        </Link>
       </div>
 
       {/* Activity feed */}
@@ -1258,7 +1223,7 @@ function OperationsView({
       {/* Fleet strip */}
       <div className="card" style={{ padding: '18px 20px' }}>
         <div className="flex items-baseline justify-between mb-3">
-          <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>Fleet</div>
+          <DashboardCardLink to="/devices" title="Fleet" />
           <span className="mono text-[11px]" style={{ color: 'var(--ink-3)' }}>
             {(devices as Device[]).length} device{(devices as Device[]).length !== 1 ? 's' : ''}
             {fleetOffline > 0 && <span style={{ color: 'var(--bad)' }}> · {fleetOffline} offline</span>}
@@ -1641,6 +1606,7 @@ export default function DashboardPage() {
           usingNetflowTop={usingNetflowTop}
           recentEvents={recentEvents}
           severities={severities}
+          severityParam={severityParam}
           toggleSeverity={toggleSeverity}
           navigate={navigate}
         />

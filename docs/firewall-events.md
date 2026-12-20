@@ -1,7 +1,7 @@
 # Firewall logs
 
-The **Security → Firewall Logs** page presents RouterOS firewall packet logs as
-structured events.
+Open **Security & Access → Security → Firewall Logs** to read RouterOS firewall
+packet logs as structured events.
 
 Each row can show:
 
@@ -43,14 +43,14 @@ become **From zone** and **To zone** and show zone names instead of interfaces. 
 from the router itself shows **Router** as its zone. The chain is left out on those lines,
 since the zones already say where the traffic went.
 
-Each zone shows as a coloured badge. The manager doesn't know which zone you trust, so the
-colour comes from the name:
+Each zone shows as a colored badge. The manager doesn't know which zone you trust, so the
+color comes from the name:
 
 - names like untrust, WAN, outside or internet are red;
 - trust, LAN, inside or internal are green;
 - DMZ, guest or IoT are amber;
 - Router is grey;
-- any other zone gets a colour of its own that stays the same from page to page.
+- any other zone gets a color of its own that stays the same from page to page.
 
 - An interface in no zone shows as the interface name, in italics.
 - When the page mixes zone and non-zone devices, the columns are labelled **From** and **To**.
@@ -78,7 +78,7 @@ Reverse DNS answers are kept for an hour and misses for ten minutes. A page wait
 default, because reverse DNS sends the addresses on the page to the manager's DNS server.
 Search still matches addresses, not names.
 
-## Application and row colours
+## Application and row colors
 
 The **Application** column names the service behind a line's port (#415): 443 is HTTPS, 587 is
 SUBMISSION, 8291 is WINBOX. It goes by the destination port, or by the source port for a reply
@@ -90,7 +90,7 @@ matches ports, not names.
 Names you add under **Settings → Firewall Logs** also name applications in
 [Traffic](traffic.md#what-it-shows), for ports it would otherwise count as Other TCP or Other UDP.
 
-Two kinds of background traffic get a row colour, so they stand apart:
+Two kinds of background traffic get a row color, so they stand apart:
 
 - **DHCP**: UDP 67/68, and DHCPv6 on 546/547. A DHCP discover to 255.255.255.255 counts as
   DHCP.
@@ -98,12 +98,12 @@ Two kinds of background traffic get a row colour, so they stand apart:
   broadcast address (192.168.88.255, say) isn't recognised, because the log line doesn't carry
   the mask.
 
-Set both under **Settings**, **Firewall Logs**, or with **Port names & colours** on the page.
-Each colour can be one of nine, or **None**. **Port Names** adds a port the list doesn't know, or
+Set both under **Settings**, **Firewall Logs**, or with **Port names & colors** on the page.
+Each color can be one of nine, or **None**. **Port Names** adds a port the list doesn't know, or
 names one it does your way, for TCP, UDP or both. A port can also be a range, such as
 `5000-5100`, which names every port in it (from [@ronchan44](https://github.com/ronchan44)'s #415). A single port listed as
 well keeps its own name, a narrower range wins over a wider one, and two ranges can't overlap.
-Show the built-in list to see what it already names; a port you've renamed is struck out there. Everyone sees the same names and colours;
+Show the built-in list to see what it already names; a port you've renamed is struck out there. Everyone sees the same names and colors;
 only admins change them.
 
 ## Where the events come from
@@ -145,7 +145,8 @@ Users with write access can select **Configure monitoring** on the Firewall
 Logs page.
 
 The dialog shows firewall filter rules for the selected device and allows
-logging to be enabled per rule. MikroTik Manager changes only the rule's
+logging to be enabled per rule. The **IPv4 / IPv6** switch at the top picks the
+`/ip/firewall` or `/ipv6/firewall` filter rules. MikroTik Manager changes only the rule's
 logging settings; it does not change the rule action, match conditions, or
 order.
 
@@ -209,16 +210,15 @@ MTM-FW-DROP mtm#7f3a input: in:ether1 out:(unknown 0), proto TCP ...
 
 ## Device Logs
 
-Firewall packet logs have their own **Security → Firewall Logs** page, so they
-are hidden from **Device Logs** by default.
+Open **Monitor → Events** for Device Logs. Firewall packets are hidden there by
+default because they have a dedicated **Firewall Logs** page.
 
 Enable the **Firewall packets** toggle on Device Logs to include them in that
 view when needed.
 
 ## Retention and clearing
 
-Firewall packet logs have a separate retention setting under **Settings → General →
-Data Retention**. The default firewall log retention is **7 days**.
+Firewall packet logs have a separate retention setting under **Settings → Data Retention**. The default firewall log retention is **7 days**.
 
 Other device events continue to use the normal `retention_events_days` setting.
 

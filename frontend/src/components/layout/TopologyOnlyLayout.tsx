@@ -5,6 +5,7 @@ import { useAuthStore } from '../../store/authStore';
 import { useThemeStore } from '../../store/themeStore';
 import { signOut } from '../../services/api';
 import { useAccessRefresh } from '../../hooks/useAccessRefresh';
+import { useDisplayRenew } from '../../hooks/useDisplayRenew';
 import SiteSelector from './SiteSelector';
 import TopologyPage from '../../pages/TopologyPage';
 import { AutoReloadOnUpdate } from '../UpdatedBanner';
@@ -16,6 +17,7 @@ import { AutoReloadOnUpdate } from '../UpdatedBanner';
  */
 export default function TopologyOnlyLayout() {
   useAccessRefresh();
+  useDisplayRenew();
   const username = useAuthStore((s) => s.user?.username);
   const { theme, toggleTheme } = useThemeStore();
   const navigate = useNavigate();
@@ -36,8 +38,8 @@ export default function TopologyOnlyLayout() {
       <header className="flex flex-wrap items-center gap-3 px-4 py-2 border-b" style={{ borderColor: 'var(--line)', background: 'var(--surface)' }}>
         <img src="/logo-light.svg" alt="" className="w-8 h-8 block dark:hidden" />
         <img src="/logo-dark.svg" alt="" className="w-8 h-8 hidden dark:block" />
-        <span className="font-semibold text-gray-900 dark:text-white">Network map</span>
-        <div className="w-56 max-w-full">
+        <span className="font-semibold text-gray-900 dark:text-white">Network Map</span>
+        <div className="w-56 max-w-full px-[14px] pt-3">
           <SiteSelector isCollapsed={false} />
         </div>
         <div className="ml-auto flex items-center gap-2">

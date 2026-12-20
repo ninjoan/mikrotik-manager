@@ -17,6 +17,7 @@ import { interruptedOutcome, INTERRUPTED_RUN_ERROR } from '../utils/interrupted'
 import { describeUpdateStatus, type UpdateStatus } from '../utils/updateStatus';
 import { upgradeDecision, verifyUpgrade, scheduleDecision } from '../utils/firmwarePlan';
 import { mirrorForDevice, newestCompleteVersion, type MirrorRow } from './firmwareMirror';
+import { takesPreReleases } from '../utils/firmwareMirror';
 import { matchLocalUpdate, packageFileName, packageRoom } from '../utils/firmwareMirror';
 import { runSshCommand, looksLikeFailure, type SshExecDevice } from './sshExec';
 import { withSafeApply, type GuardDevice } from './changeGuard/ChangeGuard';
@@ -129,6 +130,8 @@ export class FirmwareOrchestrator {
   routerbootSettleMs = ROUTERBOOT_SETTLE_MS;
   private activeRolloutId: number | null = null;
   private cancelRequested = false;
+  /** Devices whose image is downloading now, by rollout item: what Cancel stops (#586). */
+  private downloading = new Map<number, DeviceRow>();
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
   private backupService = new BackupService();
 
@@ -260,11 +263,23 @@ export class FirmwareOrchestrator {
     void this.run(rollout).catch(async (e) => {
       console.error(`[Firmware] rollout #${rolloutId} crashed:`, e);
       await query(`UPDATE firmware_rollouts SET status='failed', finished_at=NOW() WHERE id=$1`, [rolloutId]);
-    }).finally(() => { this.activeRolloutId = null; });
+    }).finally(() => { this.activeRolloutId = null; this.downloading.clear(); });
   }
 
   cancel(rolloutId: number): void {
-    if (this.activeRolloutId === rolloutId) this.cancelRequested = true;
+    if (this.activeRolloutId !== rolloutId) return;
+    this.cancelRequested = true;
+    // A download only stopped at the next device held the rollout for as long
+    // as the download took, while the page said it was cancelled (#586).
+    // Nothing is installed before the reboot, so stopping one is safe; it's
+    // sent on a connection of its own, as the download holds the other.
+    for (const device of this.downloading.values()) {
+      const c = new DeviceCollector(device);
+      void c.connect()
+        .then(() => c.cancelUpdateDownload())
+        .catch((e) => console.warn(`[Firmware] ${device.name}: could not stop the download: ${(e as Error).message}`))
+        .finally(() => c.disconnect());
+    }
   }
 
   private async run(rollout: RolloutRow): Promise<void> {
@@ -356,6 +371,7 @@ export class FirmwareOrchestrator {
       return false;
     }
     const fail = async (error: string) => {
+      this.downloading.delete(item.id);
       console.error(`[Firmware] ${device.name}: ${error}`);
       await this.setItem(item.id, { status: 'failed', error });
       await query(`UPDATE firmware_rollout_devices SET finished_at=NOW() WHERE id=$1`, [item.id]);
@@ -408,10 +424,29 @@ export class FirmwareOrchestrator {
     let uptimeBefore: number | null;
     // Read from the device just before the download, not the stored copy: the
     // "before" version and the target are what the result is checked against.
-    let installed: string;
-    let latest: string;
+    let installed = '';
+    let latest = '';
     const collector = new DeviceCollector(device);
     const step = (msg: string) => console.log(`[Firmware] ${device.name}: ${msg}`);
+    // Cancel pressed while this device was downloading (#586): stop the
+    // download if it's still going, and never reboot.
+    const cancelled = async (): Promise<boolean> => {
+      this.downloading.delete(item.id);
+      await collector.cancelUpdateDownload().catch(() => {});
+      const s = await collector.getUpdateStatusParsed().catch(() => null);
+      collector.disconnect();
+      const stays = installed ? `stays on ${installed}` : 'keeps its version';
+      const landed = s?.state === 'downloaded'
+        ? ` The image had already downloaded, and RouterOS installs a downloaded image at its next reboot: delete the .npk file under Files to stay on ${installed || 'this version'}.`
+        : '';
+      step(`cancelled during the download (${s ? describeUpdateStatus(s) : 'status unreadable'})`);
+      await this.setItem(item.id, {
+        status: 'skipped',
+        error: `Cancelled while downloading${latest ? ` ${latest}` : ''}. Nothing was rebooted, and the device ${stays}.${landed}`,
+      });
+      await query(`UPDATE firmware_rollout_devices SET finished_at=NOW() WHERE id=$1`, [item.id]);
+      return false;
+    };
     // Pull from the local mirror when the rollout asks for it and this device
     // is set up for one; anything else downloads from MikroTik as before (#193).
     const mirror = rollout.package_source === 'mirror' ? await mirrorForDevice(device.id).catch(() => null) : null;
@@ -467,6 +502,8 @@ export class FirmwareOrchestrator {
       // and was reported as "rebooted but still reports X", which was true and
       // was our doing (#141).
       step(`downloading ${latest} (installed ${installed || 'unknown'}, ${freeMb || '?'} MB free)`);
+      this.downloading.set(item.id, device);
+      if (this.cancelRequested) return cancelled();
 
       let outcome: UpdateStatus | null = null;
       let reachedPercent: number | null = null;
@@ -502,6 +539,7 @@ export class FirmwareOrchestrator {
         }
       }
 
+      if (this.cancelRequested) return cancelled();
       if (outcome?.state === 'error') {
         collector.disconnect();
         const got = reachedPercent != null ? ` It reached ${reachedPercent}%.` : '';
@@ -542,6 +580,7 @@ export class FirmwareOrchestrator {
           }
         }
 
+        if (this.cancelRequested) return cancelled();
         if (!started) {
           collector.disconnect();
           const got = reachedPercent != null
@@ -597,6 +636,7 @@ export class FirmwareOrchestrator {
         await sleep(DOWNLOAD_POLL_MS);
       }
 
+      if (this.cancelRequested) return cancelled();
       if (!downloaded) {
         collector.disconnect();
         const got = reachedPercent != null
@@ -611,6 +651,9 @@ export class FirmwareOrchestrator {
 
       }
 
+      // The last moment a cancel can stop this device: after this it reboots.
+      if (this.cancelRequested) return cancelled();
+      this.downloading.delete(item.id);
       step(`image confirmed on device; rebooting into ${latest}`);
       await this.setItem(item.id, { to_version: latest });
       await collector.reboot();
@@ -773,7 +816,9 @@ export class FirmwareOrchestrator {
     const packages = await collector.getInstalledPackages();
     if (installed) await this.setItem(item.id, { from_version: installed });
 
-    const target = await newestCompleteVersion(mirror.id, arch, packages);
+    // A testing release only for a device on testing or development (Discussion #85).
+    const channel = (device as DeviceRow & { update_channel?: string | null; reported_update_channel?: string | null });
+    const target = await newestCompleteVersion(mirror.id, arch, packages, takesPreReleases(channel.update_channel ?? channel.reported_update_channel));
     if (!target) {
       return { kind: 'fail', error: `The local mirror has no version with every package this device runs (${packages.join(', ')} for ${arch || 'unknown architecture'}). Sync the mirror, or roll out from MikroTik.` };
     }

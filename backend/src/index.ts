@@ -15,6 +15,7 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 import { pool, queryOne, query } from './config/database';
+import { parseTrustedProxies } from './config/trustedProxies';
 import { initOuiDatabase } from './utils/oui';
 import { startAsnDatabase } from './utils/asnDatabase';
 import { readyLimiterRedis, redis, waitForRedis } from './config/redis';
@@ -54,6 +55,7 @@ import { corsMiddlewareOptions, socketIoCorsOptions } from './utils/corsOrigins'
 import authRoutes from './routes/auth';
 import timeFormatRoutes from './routes/timeFormat';
 import oidcRoutes from './routes/oidc';
+import displayRoutes from './routes/displays';
 import auditLogRoutes from './routes/auditLog';
 import tagsRoutes from './routes/tags';
 import maintenanceWindowsRoutes from './routes/maintenanceWindows';
@@ -70,6 +72,8 @@ import { startMirrorScheduler } from './services/firmwareMirror';
 import automationRoutes from './routes/automation';
 import { reportService } from './services/ReportService';
 import { commandScheduler } from './services/CommandScheduler';
+import { timedChangeService } from './services/TimedChangeService';
+import timedChangesRoutes from './routes/timedChanges';
 import { firmwareOrchestrator } from './services/FirmwareOrchestrator';
 import { commandRunner } from './services/CommandRunner';
 import operationsRoutes from './routes/operations';
@@ -98,6 +102,7 @@ import siteGroupsRoutes from './routes/siteGroups';
 import supportFilesRoutes from './routes/supportFiles';
 import romonRoutes from './routes/romon';
 import clientIpSourcesRoutes from './routes/clientIpSources';
+import unifiRoutes from './routes/unifi';
 import certificatesRoutes from './routes/certificates';
 import routingRoutes from './routes/routing';
 import platformBackupRoutes from './routes/platformBackup';
@@ -110,12 +115,23 @@ import reviewRoutes from './routes/review';
 import aiConnectionsRoutes from './routes/aiConnections';
 import tunnelsRoutes from './routes/tunnels';
 import ipsecTunnelsRoutes from './routes/ipsecTunnels';
+import wireguardTunnelsRoutes from './routes/wireguardTunnels';
+import remoteSitesRoutes from './routes/remoteSites';
 import zerotierRoutes from './routes/zerotier';
+import clientIsolationRoutes from './routes/clientIsolation';
+import geoListRoutes from './routes/geoLists';
+import gatewayRoutes from './routes/gateways';
+import floorPlanRoutes from './routes/floorPlans';
+import { resyncStaleLists } from './services/geoLists';
 import siteWifiRoutes from './routes/siteWifi';
 import vrfRoutes from './routes/vrf';
 import reverseProxyRoutes from './routes/reverseProxy';
 import firewallBansRoutes from './routes/firewallBans';
 import mlagRoutes from './routes/mlag';
+import portTagsRoutes from './routes/portTags';
+import vlanColorsRoutes from './routes/vlanColors';
+import bridgeColorsRoutes from './routes/bridgeColors';
+import ipamRoutes from './routes/ipam';
 import adoptionRoutes, { setPollerService as setAdoptionPoller } from './routes/adoption';
 import { siteContext } from './middleware/site';
 import { changePreview } from './middleware/changePreview';
@@ -165,8 +181,28 @@ RouterOSClient.tlsVerifier = async (host, port, fingerprint, raw, jumpHostId) =>
 RouterOSClient.channelOpener = openForwardedChannel;
 
 const app = express();
-// nginx sits exactly one hop in front; trust its X-Forwarded-For so req.ip is the real client IP
-app.set('trust proxy', 1);
+// Compose's nginx sits exactly one hop in front, so the historical behaviour
+// trusts one hop. Behind a multi-hop proxy chain, name the proxies with
+// BACKEND_TRUSTED_PROXIES and only they may set the client address and scheme.
+// Parsing throws on a malformed entry, so a typo cannot silently widen what the
+// API believes.
+const trustedProxies = parseTrustedProxies(process.env.BACKEND_TRUSTED_PROXIES);
+app.set(
+  'trust proxy',
+  trustedProxies.enabled ? (address: string) => trustedProxies.matches(address) : 1
+);
+
+// Express uses the same trust rule for req.ip and req.secure; the Socket.IO
+// namespaces resolve their client address through this helper so the audit log
+// and rate limits agree with the HTTP side.
+function resolveClientIp(
+  forwardedFor: string | string[] | undefined,
+  peer: string | undefined
+): string {
+  return trustedProxies.enabled
+    ? trustedProxies.clientIp(forwardedFor, peer)
+    : clientIpBehindProxy(forwardedFor, peer);
+}
 // Express 5 parses query strings with Node's simple parser; keep the qs
 // parser Express 4 used, so `ids[]=1&ids[]=2` (axios' array form) and nested
 // keys still arrive as arrays and objects.
@@ -235,7 +271,7 @@ io.on('connection', (socket) => {
 const torchNs = attachTorch(io, {
   socketSession,
   roleOnDevice,
-  clientIp: (socket) => clientIpBehindProxy(socket.handshake.headers['x-forwarded-for'], socket.handshake.address),
+  clientIp: (socket) => resolveClientIp(socket.handshake.headers['x-forwarded-for'], socket.handshake.address),
 });
 
 // ─── SSH Terminal namespace ────────────────────────────────────────────────────
@@ -314,7 +350,7 @@ terminalNs.on('connection', (socket) => {
   let shellStream: ClientChannel | null = null;
   const user = socket.data.user as AuthPayload;
   // The user's address, not nginx's (P2-33).
-  const clientIp = clientIpBehindProxy(socket.handshake.headers['x-forwarded-for'], socket.handshake.address);
+  const clientIp = resolveClientIp(socket.handshake.headers['x-forwarded-for'], socket.handshake.address);
 
   socket.on('start', async (payload: { deviceId: number; cols?: number; rows?: number }) => {
     const { deviceId, cols = 80, rows = 24 } = payload;
@@ -480,18 +516,29 @@ app.get('/api/health', (_req, res) => {
 
 // ─── Routes ───────────────────────────────────────────────────────────────────
 app.use('/api/auth/oidc', oidcRoutes);
+app.use('/api/auth/display', displayRoutes);
 app.use(mcpMetadataRoutes);
 app.use('/api/mcp', mcpRoutes);
 app.use('/api/review', reviewRoutes);
 app.use('/api/ai-connections', aiConnectionsRoutes);
 app.use('/api/tunnels', tunnelsRoutes);
 app.use('/api/ipsec-tunnels', ipsecTunnelsRoutes);
+app.use('/api/wireguard-tunnels', wireguardTunnelsRoutes);
+app.use('/api/remote-sites', remoteSitesRoutes);
 app.use('/api/zerotier', zerotierRoutes);
+app.use('/api/client-isolation', clientIsolationRoutes);
+app.use('/api/geo-lists', geoListRoutes);
+app.use('/api/gateways', gatewayRoutes);
+app.use('/api/floor-plans', floorPlanRoutes);
 app.use('/api/site-wifi', siteWifiRoutes);
 app.use('/api/vrf', vrfRoutes);
 app.use('/api/reverse-proxy', reverseProxyRoutes);
 app.use('/api/firewall-bans', firewallBansRoutes);
 app.use('/api/mlag', mlagRoutes);
+app.use('/api/port-tags', portTagsRoutes);
+app.use('/api/vlan-colors', vlanColorsRoutes);
+app.use('/api/bridge-colors', bridgeColorsRoutes);
+app.use('/api/ipam', ipamRoutes);
 app.use('/api/auth', authRoutes);
 app.use('/api/auth/time-format', timeFormatRoutes);
 app.use('/api/devices', devicesRoutes);
@@ -529,11 +576,13 @@ app.use('/api/config-templates', configTemplatesRoutes);
 app.use('/api/config-history', configHistoryRoutes);
 app.use('/api/system', systemRoutes);
 app.use('/api/commands', commandRoutes);
+app.use('/api/timed-changes', timedChangesRoutes);
 app.use('/api/sites', sitesRoutes);
 app.use('/api/site-groups', siteGroupsRoutes);
 app.use('/api/support-files', supportFilesRoutes);
 app.use('/api/romon', romonRoutes);
 app.use('/api/client-ip-sources', clientIpSourcesRoutes);
+app.use('/api/unifi', unifiRoutes);
 app.use('/api/ssh-keys', sshKeysRoutes);
 app.use('/api/command-templates', commandTemplatesRoutes);
 app.use('/api/command-secrets', commandSecretsRoutes);
@@ -648,16 +697,20 @@ async function start(): Promise<void> {
   await query(`UPDATE clients SET vendor = NULL WHERE vendor = ''`).catch(() => {});
 
   // Start loading the OUI database in the background (doesn't block startup)
-  // Dark Site Mode: read before the first download attempt, which happens here.
+  // Local-Only Mode: read before the first download attempt, which happens here.
   const ouiAllowed = await query<{ value: unknown }>(
     `SELECT value FROM app_settings WHERE key = 'oui_download_enabled'`
   ).then((r) => r[0]?.value !== false).catch(() => true);
   initOuiDatabase(ouiAllowed).catch(() => {});
-  // Who owns an IP address, for naming traffic destinations (#366). Dark Site
+  // Who owns an IP address, for naming traffic destinations (#366). Local-Only
   // Mode is read before each download, so turning it off takes effect at once.
   startAsnDatabase(() => query<{ value: unknown }>(
     `SELECT value FROM app_settings WHERE key = 'asn_download_enabled'`
   ).then((r) => r[0]?.value !== false).catch(() => false));
+  // Country and AS lists (#594) follow the database: synced again when it's
+  // newer, or a week on. Checked every six hours, first ten minutes in.
+  setTimeout(() => { void resyncStaleLists().catch(() => {}); }, 600_000).unref();
+  setInterval(() => { void resyncStaleLists().catch(() => {}); }, 6 * 3_600_000).unref();
 
   // Wait for Redis: queues made before it answers never recover (D507)
   await waitForRedis();
@@ -710,6 +763,7 @@ async function start(): Promise<void> {
   reportService.startScheduler();
   // Scheduled bulk commands (#359), after interrupted runs are reconciled above.
   commandScheduler.start();
+  timedChangeService.start();
 
   // Start HTTP server. No host given, Node listens on :: (IPv4 and IPv6) where
   // the kernel has IPv6 and falls back to 0.0.0.0 where it doesn't (#231).

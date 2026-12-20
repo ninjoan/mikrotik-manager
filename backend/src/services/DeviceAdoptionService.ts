@@ -7,9 +7,9 @@ import { createDeviceFromBody } from './deviceCreation';
 import type { PollerService } from './PollerService';
 import {
   collectCandidates, tempAddressCandidates, validateTargetAddress,
-  fetchAuthHeader, needsJumpHost, stripPrefix, TEMP_COMMENT,
+  fetchAuthHeader, setPasswordOp, needsJumpHost, stripPrefix, TEMP_COMMENT,
   jumpInterface, detectDeviceType, hasMac,
-  recommendMode, assessFactoryState, validatePlan, buildPlanOps, planInterface,
+  recommendMode, assessFactoryState, validatePlan, buildPlanOps, planInterface, bridgeLists,
   leasedAddress, judgeConflict, arpRowResolved,
   type AdoptionCandidate, type NeighborRow, type RestOp, type ModeRecommendation,
   type AddressPlan,
@@ -36,8 +36,13 @@ export interface AdoptionRequest {
    * management VLAN. Asked for rather than inferred — see AddressPlan.
    */
   plan: AddressPlan;
-  /** The unique password printed on the unit. */
+  /** The unique password printed on the unit, or '' for one that has none (#648). */
   password: string;
+  /**
+   * A password to set before anything else is changed (#648): required when
+   * `password` is empty, so a device isn't adopted without one.
+   */
+  newPassword?: string;
   username?: string;
   identity?: string;
   /** Name to register it under. Defaults to the identity. */
@@ -244,6 +249,10 @@ export class DeviceAdoptionService {
       if (!reach.ok) return { ok: false, steps, error: reach.reason };
     }
 
+    const user = req.username || 'admin';
+    // The device's password as adoption goes: the one it came with, then the
+    // new one once that is set and proven (#648).
+    let password = req.password;
     let client: RouterOSClient | null = null;
     // Set before the add is sent, so cleanup runs even if the add's reply or
     // the read-back is lost (outside review C9).
@@ -290,7 +299,7 @@ export class DeviceAdoptionService {
       }
       note(`reached ${candidate.address}`, true, `${recv}/3 replies`);
 
-      const headers = fetchAuthHeader(req.username || 'admin', req.password);
+      let headers = fetchAuthHeader(user, password);
       const rest = (op: RestOp) => this.rest(client!, candidate.address, headers, op);
 
       // A read first: it proves the password before anything is written, so a
@@ -300,7 +309,9 @@ export class DeviceAdoptionService {
         note('authenticated to target', false, probe.error);
         return {
           ok: false, steps,
-          error: 'Could not authenticate to the device. Check the password printed on the unit.',
+          error: password
+            ? 'Could not authenticate to the device. Check the password printed on the unit.'
+            : "The device didn't accept an empty password. If it has one, enter it: it's printed on the unit.",
         };
       }
       note('authenticated to target', true);
@@ -355,6 +366,27 @@ export class DeviceAdoptionService {
       }
       note('confirmed factory-default', true, assessment.signals.join(', ') || undefined);
 
+      // A new password goes on first (#648), and is proven by logging in with
+      // it, so nothing else is changed on a device that would be left without
+      // one, or with one nobody can log in with.
+      if (req.newPassword) {
+        const op = setPasswordOp(user, req.newPassword);
+        const set = await rest(op);
+        note(op.describe, set.ok, set.error);
+        if (!set.ok) return { ok: false, steps, error: `Couldn't set the new password: ${set.error}. Nothing else was changed.` };
+        password = req.newPassword;
+        headers = fetchAuthHeader(user, password);
+        const check = await rest({ method: 'get', path: 'system/resource', describe: 'log in with the new password' });
+        note('logged in with the new password', check.ok, check.error);
+        if (!check.ok) {
+          return {
+            ok: false, steps,
+            error: 'The new password was set, but logging in with it failed. Nothing else was changed: ' +
+                   'try logging in to the device with the new password.',
+          };
+        }
+      }
+
       // Conflict check, from the jump host's own view of the segment. This is
       // the check whose absence would have let the flow assign an address that
       // was already answering — both halves are needed, see judgeConflict.
@@ -370,7 +402,23 @@ export class DeviceAdoptionService {
         note(`checked ${req.plan.address} is free`, true, 'no ARP entry, no ping reply');
       }
 
-      for (const op of buildPlanOps({ plan: req.plan, identity: req.identity })) {
+      // A management VLAN goes in the bridge's interface lists, or the
+      // factory firewall drops management on it (#633). Unread, nothing is
+      // written: adopting it anyway would strand the device.
+      let lists: string[] = [];
+      if (req.plan.vlanId) {
+        const members = await this.readMany(rest, 'interface/list/member');
+        if (members === null) {
+          note('read interface lists', false);
+          return {
+            ok: false, steps,
+            error: "Couldn't read the device's interface lists, which a management VLAN has to join. Nothing was changed.",
+          };
+        }
+        lists = bridgeLists(members);
+      }
+
+      for (const op of buildPlanOps({ plan: req.plan, identity: req.identity, bridgeLists: lists })) {
         const r = await rest(op);
         note(op.describe, r.ok, r.error);
         if (!r.ok) return { ok: false, steps, error: `Failed to ${op.describe}: ${r.error}` };
@@ -409,14 +457,14 @@ export class DeviceAdoptionService {
     // it's registered (directly, or through its SSH jump host); the borrowed
     // device is done.
     const ip = req.plan.mode === 'static' ? stripPrefix(req.plan.address) : (learnedIp as string);
-    const reachable = await this.verifyReachable(ip, req.username || 'admin', req.password, via);
+    const reachable = await this.verifyReachable(ip, user, password, via);
     note(`manager reached ${ip} over the API${via != null ? ' through its jump host' : ''}`, reachable);
     if (!reachable) {
       return { ok: false, steps, error: `Configured, but ${ip} is not answering the API from the manager` };
     }
 
     if (req.removeFactoryAddress) {
-      const dropped = await this.removeFactoryAddress(ip, req.username || 'admin', req.password, via);
+      const dropped = await this.removeFactoryAddress(ip, user, password, via);
       note('removed factory 192.168.88.1 address', dropped.ok, dropped.detail);
     }
 
@@ -424,8 +472,8 @@ export class DeviceAdoptionService {
       {
         name: req.name || req.identity || `mikrotik-${req.mac.slice(-5).replace(':', '')}`,
         ip_address: ip,
-        api_username: req.username || 'admin',
-        api_password: req.password,
+        api_username: user,
+        api_password: password,
         device_type: deviceType ?? 'router',
         jump_host_id: via,
       },

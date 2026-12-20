@@ -20,6 +20,8 @@ export interface PortVlanData {
   mode?: 'access' | 'trunk';
   replace_tagged?: boolean;
   tagged_only?: boolean;
+  /** A timed change (#580): when the switch changes the port back, ISO. */
+  revert_at?: string;
 }
 
 const taggedIds = (info: BridgeVlanEntry | null | undefined): number[] =>
@@ -71,6 +73,17 @@ export function vlanRoleData(form: VlanRoleForm): PortVlanData | null {
     pvid: form.pvid, tagged_vlans: tagged, untagged_vlans: form.tagged_only ? [] : [form.pvid],
     mode: 'trunk', replace_tagged: true, tagged_only: form.tagged_only,
   };
+}
+
+/**
+ * What's wrong with a form's VLAN ID, or null. The ID can be one the switch
+ * doesn't have yet (#579: with MVRP a VLAN only appears once a port uses it),
+ * so only the range is checked.
+ */
+export function vlanRoleError(form: VlanRoleForm): string | null {
+  if (form.vlan_mode === 'none') return null;
+  const ok = Number.isInteger(form.pvid) && form.pvid >= 1 && form.pvid <= 4094;
+  return ok ? null : 'Enter a VLAN ID from 1 to 4094.';
 }
 
 /** True when a form asks for something other than what it was opened with. */

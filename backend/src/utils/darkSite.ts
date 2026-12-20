@@ -1,5 +1,5 @@
 /**
- * Dark Site Mode: every feature that reaches the internet, each switchable.
+ * Local-Only Mode: every feature that reaches the internet, each switchable.
  *
  * Collected in one place after a user running an isolated network found them
  * one at a time. #106 added a switch for maps; #159 found the dashboard still
@@ -36,8 +36,8 @@ export const DARK_SITE_FEATURES: DarkSiteFeature[] = [
   {
     key: 'maps_enabled',
     label: 'Maps and address lookup',
-    destination: '*.tile.openstreetmap.org, nominatim.openstreetmap.org',
-    cost: 'No location maps; addresses are still stored as text. The address you type is sent to Nominatim when this is on.',
+    destination: '*.tile.openstreetmap.org, nominatim.openstreetmap.org, and your satellite imagery provider if one is set',
+    cost: 'No location maps or satellite floor plans; addresses are still stored as text, and uploaded floor plans still work. The address you type is sent to Nominatim when this is on.',
   },
   {
     key: 'update_check_enabled',

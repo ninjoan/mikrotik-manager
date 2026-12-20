@@ -260,6 +260,43 @@
            transition-colors duration-150;
   }
 
+  .settings-sheet {
+    @apply min-w-0 max-w-[58rem] rounded-xl border border-line bg-surface;
+  }
+
+  .settings-section {
+    @apply min-w-0 px-[min(1.25rem,6.25vw)] py-5 sm:px-7 sm:py-6;
+  }
+
+  .settings-section-flush {
+    @apply min-w-0;
+  }
+
+  .settings-section > p {
+    @apply max-w-prose;
+  }
+
+  .settings-group > :is(.settings-section, .settings-section-flush, .settings-group)
+    ~ :is(.settings-section, .settings-section-flush, .settings-group) {
+    @apply border-t border-line;
+  }
+
+  :where(.settings-workspace) :is(.btn-primary, .btn-secondary, .btn-danger) {
+    @apply inline-flex min-h-8 items-center justify-center rounded-md px-2.5 py-1 text-[13px] leading-5
+           focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent;
+  }
+
+  @media (pointer: coarse) {
+    :where(.settings-workspace) :is(.btn-primary, .btn-secondary, .btn-danger) {
+      @apply relative min-w-11;
+    }
+
+    :where(.settings-workspace) :is(.btn-primary, .btn-secondary, .btn-danger)::after {
+      content: '';
+      @apply absolute -inset-y-1.5 inset-x-0;
+    }
+  }
+
   /* ── Form elements ── */
   .input {
     background: var(--surface-2);
@@ -379,6 +416,13 @@
   }
 }
 
+/* An animated line flows source to target; a root cable reported from its upper
+   end runs the other way, so its flow still goes up to the root. Outside the
+   layers, like React Flow's own rule, or that rule would win. */
+.topology-reactflow .react-flow__edge.animated.flow-reverse path {
+  animation-direction: reverse;
+}
+
 /* Recharts 3 makes charts keyboard-focusable. Keep the focus ring for keyboard
    users, but not after a mouse click, which recharts 2 never showed. */
 .recharts-surface:focus:not(:focus-visible) {
@@ -424,7 +468,7 @@
   }
 }
 
-/* ── Compact rows (Settings → Appearance → Row spacing) ──
+/* ── Compact rows (Settings → Preferences → Appearance → Row spacing) ──
    Outside @layer so it is never purged, and scoped by the attribute so it
    outranks the padding utilities it tightens. Comfortable is the spacing
    from before, untouched. Empty-state cells (py-6, py-8) and cells that were
@@ -465,4 +509,20 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Printing (#630): one long sheet, every row of every table, nothing cut off
+   by a scroll box, and colors as on screen (port states, VLAN strips). The
+   layout drops the menus; buttons and inputs that do nothing on paper go too. */
+@media print {
+  @page { margin: 12mm; }
+  html, body, #root { height: auto !important; overflow: visible !important; background: #fff !important; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .overflow-auto, .overflow-x-auto, .overflow-y-auto, .overflow-hidden { overflow: visible !important; }
+  [class*='max-h-'] { max-height: none !important; }
+  .sticky { position: static !important; }
+  thead { display: table-header-group; }
+  tr, svg { break-inside: avoid; }
+  .card { box-shadow: none !important; }
+  .print-hide, .react-flow__minimap, .react-flow__controls { display: none !important; }
 }

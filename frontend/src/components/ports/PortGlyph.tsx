@@ -5,8 +5,8 @@ import { classifyPort, portBasis, type PortLike } from '../../utils/portClass';
  * Faceplate ports drawn as the hardware looks (#412, after Ron's mockup):
  * an RJ45 jack, an SFP cage, a QSFP28 or QSFP-DD cage, one lane of a cage
  * that's broken out, or a virtual port with no jack at all. All 32 high; the
- * width follows the kind. Colours come from the theme, so up ports take the
- * accent colour.
+ * width follows the kind. Colors come from the theme, so up ports take the
+ * accent color.
  */
 export type GlyphKind = 'rj45' | 'sfp' | 'qsfp' | 'qsfpdd' | 'lane' | 'virtual';
 export type GlyphState = 'up' | 'down' | 'disabled';
@@ -39,13 +39,17 @@ export function glyphKind(port: PortLike & { link_rate?: string | null; speed?: 
   return dd ? 'qsfpdd' : 'qsfp';
 }
 
-export default function PortGlyph({ kind, state, tone, watts }: {
+export default function PortGlyph({ kind, state, tone, watts, poe, powering }: {
   kind: GlyphKind;
   state: GlyphState;
-  /** Errors or low optic light: the frame and the "!" take this colour. */
+  /** Errors or low optic light: the frame and the "!" take this color. */
   tone?: string | null;
   /** PoE draw; shown as a badge when above zero. */
   watts?: number;
+  /** The port can supply PoE (#632): a bolt in the corner, yellow while it powers something. */
+  poe?: boolean;
+  /** It powers something now, where the draw isn't known (a UniFi port). */
+  powering?: boolean;
 }) {
   const uid = useId().replace(/[^a-zA-Z0-9]/g, '');
   const metal = `pm${uid}`, glow = `pg${uid}`;
@@ -61,7 +65,8 @@ export default function PortGlyph({ kind, state, tone, watts }: {
       <circle cx={cx} cy={7.6} r={1.7} fill={color} />
     </g>
   ) : <circle key={cx} cx={cx} cy={7.6} r={1.5} fill="var(--port-jack)" opacity={0.55} />);
-  const shield = <rect x={4} y={4} width={W - 8} height={24} rx={2.2} fill={`url(#${metal})`} />;
+  // The metal comes close to the frame, as on the unit: a lean border, not a mat.
+  const shield = <rect x={2.5} y={2.5} width={W - 5} height={27} rx={2.6} fill={`url(#${metal})`} />;
   const sheen = (x: number, y: number, w: number) => <rect x={x} y={y} width={w} height={1} fill="#fff" opacity={0.07} />;
   const pads = (y: number, count: number, x0: number, x1: number) => Array.from({ length: count }, (_, i) => (
     <rect key={`${y}-${i}`} x={x0 + (i * (x1 - x0)) / (count - 1) - 0.5} y={y} width={1} height={2} rx={0.3} fill={gold} />
@@ -131,6 +136,14 @@ export default function PortGlyph({ kind, state, tone, watts }: {
         <circle cx={3} cy={3} r={5} fill={tone} stroke="var(--surface)" strokeWidth={1.2} />
         <text x={3} y={6.1} textAnchor="middle" fontSize={8.5} fontWeight={800} fill="var(--surface)" fontFamily="system-ui">!</text>
       </>}
+      {(poe || (watts ?? 0) > 0) && (() => {
+        const cx = W - 3, cy = 3, on = (watts ?? 0) > 0 || !!powering;
+        return <>
+          <circle cx={cx} cy={cy} r={5} fill={on ? '#f59e0b' : '#9ca3af'} stroke="var(--surface)" strokeWidth={1.2} />
+          <path d={`M${cx + 0.9} ${cy - 3.4} L${cx - 2} ${cy + 0.7} H${cx - 0.1} L${cx - 0.9} ${cy + 3.4} L${cx + 2} ${cy - 0.7} H${cx + 0.1} Z`}
+            fill={on ? '#1a1205' : '#ffffff'} />
+        </>;
+      })()}
       {watts && watts > 0 ? <>
         <rect x={W - 16} y={25} width={16} height={7} rx={2} fill="#f59e0b" />
         <text x={W - 8} y={30.3} textAnchor="middle" fontSize={5.6} fontWeight={800} fill="#1a1205" fontFamily="system-ui">{watts.toFixed(0)}W</text>

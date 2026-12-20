@@ -1,3 +1,4 @@
+import FaceplateStack from '../components/ports/FaceplateStack';
 import { useDateTimeFormat } from '../hooks/useDateTimeFormat';
 import { useEffect, useMemo, useRef, useState, type ReactNode, type MouseEvent as ReactMouseEvent } from 'react';
 import { usesApiTls } from '../utils/apiTls';
@@ -5,20 +6,29 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Plus, RefreshCw, Router, Trash2, ChevronRight,
-  Radar, Pencil, ShieldQuestion, Upload, Power} from 'lucide-react';
-import { devicesApi, topologyApi, metricsApi, tagsApi, adoptionApi} from '../services/api';
+  Radar, Pencil, ShieldQuestion, Upload, Power, Globe} from 'lucide-react';
+import { devicesApi, topologyApi, metricsApi, tagsApi, adoptionApi, gatewaysApi, unifiApi } from '../services/api';
 import type { Device } from '../types';
-import type { DiscoveredDevice, AdoptionCandidate} from '../services/api';
+import type { DiscoveredDevice, AdoptionCandidate, SnmpRole, RemoteSite } from '../services/api';
 import { useCanWrite, useIsSiteScoped, useAdminIn } from '../hooks/useCanWrite';
 import { useSocket } from '../hooks/useSocket';
 import clsx from 'clsx';
 import AddDeviceModal from '../components/devices/AddDeviceModal';
+import AddAnyDeviceModal from '../components/snmp/AddAnyDeviceModal';
+import SnmpDeviceGroup, { GroupHeading } from '../components/snmp/SnmpDeviceGroup';
+import { filterSnmp } from '../utils/snmpDevices';
+import { filterUnifi, mergedSnmpIds } from '../utils/unifiDevices';
+import UnifiDeviceGroup from '../components/unifi/UnifiDeviceGroup';
+import { useSnmpSites } from '../components/snmp/SnmpDeviceForm';
 import AdoptDeviceModal from '../components/devices/AdoptDeviceModal';
 import EditDeviceModal from '../components/devices/EditDeviceModal';
 import BulkCredentialsModal from '../components/devices/BulkCredentialsModal';
 import DevicePasswordModal from '../components/devices/DevicePasswordModal';
 import TryAllDiscoveredModal from '../components/devices/TryAllDiscoveredModal';
 import CsvImportModal from '../components/devices/CsvImportModal';
+import ConnectRemoteSiteModal from '../components/remoteSites/ConnectRemoteSiteModal';
+import RemoteSitesCard from '../components/remoteSites/RemoteSitesCard';
+import { deviceDeleteError } from '../utils/deviceDelete';
 import BulkTagBar from '../components/devices/BulkTagBar';
 import ColumnPicker from '../components/devices/ColumnPicker';
 import { invalidateDevice } from '../utils/invalidateDevice';
@@ -65,8 +75,8 @@ function CpuValue({ value }: { value: number | undefined }) {
 }
 
 /**
- * A single-colour sparkline says nothing about magnitude — an idle device and a
- * saturated one draw the same shape (issue #111). The line takes the colour of the
+ * A single-color sparkline says nothing about magnitude — an idle device and a
+ * saturated one draw the same shape (issue #111). The line takes the color of the
  * band its peak falls into, and is plotted against a fixed 0–100 scale so height
  * means load rather than "relative to this device's own worst moment".
  */
@@ -108,6 +118,9 @@ const LOGIN_TITLE: Record<LoginKind, string> = {
   key: 'SSH key only',
   both: 'Password for the API, verified SSH key for SSH',
 };
+
+/** A discovered neighbour that's already managed, over the API or SNMP (#607). */
+const known = (d: DiscoveredDevice) => d.duplicate_of_device_id != null || d.snmp_device_id != null;
 
 export default function DevicesPage() {
   const { formatDateTime, formatTime } = useDateTimeFormat();
@@ -157,6 +170,9 @@ export default function DevicesPage() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [adoptTarget, setAdoptTarget] = useState<AdoptionCandidate | null>(null);
   const [addPrefill, setAddPrefill] = useState<{ name?: string; ip_address?: string } | undefined>();
+  // A discovered neighbour to add over SNMP (#607): a SwOS switch has no RouterOS API.
+  const [snmpAdd, setSnmpAdd] = useState<{ name: string; address: string; role: SnmpRole } | null>(null);
+  const snmpSites = useSnmpSites();
   const [editDevice, setEditDevice] = useState<Device | null>(null);
   const [search, setSearch] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState<number | null>(null);
@@ -164,6 +180,8 @@ export default function DevicesPage() {
   const [hideDuplicates, setHideDuplicates] = useState(true);
   const [showTryAllModal, setShowTryAllModal] = useState(false);
   const [showCsvImport, setShowCsvImport] = useState(false);
+  // Connect remote site (#567): a new one, or one resumed from the list.
+  const [remoteWizard, setRemoteWizard] = useState<{ resume?: RemoteSite } | null>(null);
   // Row selection for bulk tagging (#161).
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [bulkLoginOpen, setBulkLoginOpen] = useState(false);
@@ -181,11 +199,12 @@ export default function DevicesPage() {
     dir: 'desc',
   });
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline' | 'updates'>('all');
-  // Type filter lives in the URL (?type=AP|WISP|SW|RTR) so the sidebar and legacy
-  // /routers and /switches routes can deep-link to a pre-filtered view.
+  // Type filter lives in the URL (?type=AP|WISP|SW|RTR|GW) so the sidebar and legacy
+  // /routers, /switches and /gateways routes can deep-link to a pre-filtered view.
+  // GW is SNMP gateways only (#607): no MikroTik is one.
   const [searchParams, setSearchParams] = useSearchParams();
   const rawType = searchParams.get('type');
-  const typeFilter = rawType === 'AP' || rawType === 'SW' || rawType === 'RTR' || rawType === 'WISP' ? rawType : null;
+  const typeFilter = rawType === 'AP' || rawType === 'SW' || rawType === 'RTR' || rawType === 'WISP' || rawType === 'GW' ? rawType : null;
   const setTypeFilter = (t: string | null) => {
     setSearchParams(prev => {
       const next = new URLSearchParams(prev);
@@ -193,7 +212,19 @@ export default function DevicesPage() {
       return next;
     }, { replace: true });
   };
+  // ?view=faceplates (#631): the devices the filters leave, as stacked faceplates.
+  const view: 'table' | 'faceplates' = searchParams.get('view') === 'faceplates' ? 'faceplates' : 'table';
+  const setView = (v: 'table' | 'faceplates') => {
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev);
+      if (v === 'faceplates') next.set('view', v); else next.delete('view');
+      return next;
+    }, { replace: true });
+  };
   const [tagFilter, setTagFilter] = useState<number | null>(null);
+  // ?add=snmp (Sites → Client IP Sources): Add Device open on SNMP device, until closed.
+  const addSnmpFromUrl = searchParams.get('add') === 'snmp';
+  const closeAddSnmp = () => setSearchParams((prev) => { const next = new URLSearchParams(prev); next.delete('add'); return next; }, { replace: true });
 
   const { data: devices = [], isLoading } = useQuery({
     queryKey: ['devices'],
@@ -224,7 +255,7 @@ export default function DevicesPage() {
     return m;
   }, [adoptionData]);
 
-  const { data: allTags = [] } = useQuery({
+  const { data: allTags = [], status: tagsStatus } = useQuery({
     queryKey: ['tags'],
     queryFn: () => tagsApi.list().then((r) => r.data),
   });
@@ -264,6 +295,11 @@ export default function DevicesPage() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['devices'] });
       setDeleteConfirm(null);
+    },
+    // A remote site's router or hub (#567) is refused: the server says to remove the site instead.
+    onError: (e: unknown) => {
+      setDeleteConfirm(null);
+      setRowNote({ ok: false, text: deviceDeleteError(e) });
     },
   });
 
@@ -310,6 +346,7 @@ export default function DevicesPage() {
       if (typeFilter === 'WISP' && d.device_type !== 'wisp') return false;
       if (typeFilter === 'SW' && d.device_type !== 'switch') return false;
       if (typeFilter === 'RTR' && d.device_type !== 'router') return false;
+      if (typeFilter === 'GW') return false;
       if (tagFilter != null && !d.tags?.some(t => t.id === tagFilter)) return false;
       if (apiFilter && apiKind(d) !== apiFilter) return false;
       if (loginFilter && loginKind(d) !== loginFilter) return false;
@@ -344,6 +381,38 @@ export default function DevicesPage() {
     return sorted;
   }, [devices, search, statusFilter, typeFilter, tagFilter, rackFilter, locationFilter, apiFilter, loginFilter, deviceSort]);
 
+  // Other makes read over SNMP (#607), in their role's collection: a group of their own in the same card.
+  const { data: snmpDevices = [] } = useQuery({
+    queryKey: ['gateways'],
+    queryFn: () => gatewaysApi.list().then((r) => r.data),
+    refetchInterval: 60_000,
+  });
+  // UniFi consoles' devices (1.2), the same way: their own group. One that's
+  // also added over SNMP is listed once, as UniFi (its page links the SNMP one).
+  const { data: unifiDevices = [] } = useQuery({
+    queryKey: ['unifi-devices'],
+    queryFn: () => unifiApi.devices().then((r) => r.data),
+    refetchInterval: 60_000,
+  });
+  const { data: unifiConsoles = [] } = useQuery({
+    queryKey: ['unifi-consoles'],
+    queryFn: () => unifiApi.consoles().then((r) => r.data),
+    staleTime: 60_000,
+  });
+  const otherFilter = {
+    type: typeFilter, search, status: statusFilter,
+    mikrotikOnly: tagFilter != null || !!rackFilter || !!locationFilter || !!apiFilter || !!loginFilter,
+  };
+  const snmpFiltered = useMemo(() => {
+    const merged = mergedSnmpIds(unifiDevices);
+    return filterSnmp(snmpDevices.filter((g) => !(g.source_ids ?? [g.id]).some((id) => merged.has(id))), otherFilter);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [snmpDevices, unifiDevices, typeFilter, search, statusFilter, tagFilter, rackFilter, locationFilter, apiFilter, loginFilter]);
+  const unifiFiltered = useMemo(() => filterUnifi(unifiDevices, otherFilter),
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+    [unifiDevices, typeFilter, search, statusFilter, tagFilter, rackFilter, locationFilter, apiFilter, loginFilter]);
+  const hasSnmpGateways = snmpDevices.some((g) => (g.role ?? 'gateway') === 'gateway') || unifiDevices.some((d) => d.role === 'gateway');
+
   // Bulk actions only ever apply to devices the operator can see. A selection
   // made before narrowing the filters must not quietly include hidden rows.
   const selectedVisible = filtered.filter((d) => selected.has(d.id));
@@ -355,11 +424,11 @@ export default function DevicesPage() {
 
   const discoveredList = discovered as DiscoveredDevice[];
   const duplicateCount = useMemo(
-    () => discoveredList.filter((d) => d.duplicate_of_device_id != null).length,
+    () => discoveredList.filter(known).length,
     [discoveredList]
   );
   const visibleDiscovered = useMemo(() => {
-    const base = hideDuplicates ? discoveredList.filter((d) => d.duplicate_of_device_id == null) : discoveredList;
+    const base = hideDuplicates ? discoveredList.filter((d) => !known(d)) : discoveredList;
     const sorted = [...base].sort((a, b) => {
       const val = (x: DiscoveredDevice): string | number => {
         switch (discoveredSort.key) {
@@ -436,6 +505,14 @@ export default function DevicesPage() {
               Import CSV
             </button>
             <button
+              onClick={() => setRemoteWizard({})}
+              className="btn-secondary flex items-center gap-2 text-[12px] py-[6px]"
+              title="Add a router behind NAT: it dials a hub over WireGuard and is managed through it"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              Connect remote site
+            </button>
+            <button
               onClick={() => { setAddPrefill(undefined); setShowAddModal(true); }}
               className="btn-primary flex items-center gap-2 text-[12px] py-[6px]"
             >
@@ -502,13 +579,13 @@ export default function DevicesPage() {
           );
         })}
         <div className="w-px h-[18px] mx-1" style={{ background: 'var(--line)' }} />
-        {(['AP', 'WISP', 'SW', 'RTR'] as const).map(t => {
-          const colors: Record<string, string> = { AP: 'var(--info)', WISP: 'var(--warn)', SW: 'var(--accent)', RTR: 'var(--violet)' };
+        {(['AP', 'WISP', 'SW', 'RTR', ...(hasSnmpGateways || typeFilter === 'GW' ? ['GW'] as const : [])] as const).map(t => {
+          const colors: Record<string, string> = { AP: 'var(--info)', WISP: 'var(--warn)', SW: 'var(--accent)', RTR: 'var(--violet)', GW: 'var(--good)' };
           return (
             <button
               key={t}
               onClick={() => setTypeFilter(typeFilter === t ? null : t)}
-              title={typeFilter === t ? 'Show every type' : `Show only ${t === 'AP' ? 'access points' : t === 'SW' ? 'switches' : 'routers'}`}
+              title={typeFilter === t ? 'Show every type' : `Show only ${t === 'AP' ? 'access points' : t === 'SW' ? 'switches' : t === 'GW' ? 'gateways read over SNMP' : t === 'WISP' ? 'WISP devices' : 'routers'}`}
               aria-pressed={typeFilter === t}
               className="mono text-[11px] px-[8px] py-[4px] rounded-[5px] transition-colors"
               style={{
@@ -532,15 +609,31 @@ export default function DevicesPage() {
             </FilterSelect>
           </>
         )}
-        <div className="ml-auto">
-          <ColumnPicker prefs={colPrefs} onChange={setColPrefs} />
+        <div className="ml-auto flex items-center gap-2">
+          {/* Table or Faceplates (#631): the same devices, as rows or as their front panels. */}
+          <span role="radiogroup" aria-label="View" style={{ display: 'flex', border: '1px solid var(--line)', borderRadius: 6, padding: 1 }}>
+            {(['table', 'faceplates'] as const).map((v) => (
+              <button key={v} type="button" role="radio" aria-checked={view === v} onClick={() => setView(v)}
+                title={v === 'table' ? 'The devices as a table' : 'The devices’ faceplates, one above the other'}
+                className="mono text-[11px]"
+                style={{ padding: '2px 8px', borderRadius: 4, border: 0, cursor: 'pointer',
+                  background: view === v ? 'var(--surface-3)' : 'transparent', color: view === v ? 'var(--ink)' : 'var(--ink-3)' }}>
+                {v === 'table' ? 'Table' : 'Faceplates'}
+              </button>
+            ))}
+          </span>
+          {view === 'table' && <ColumnPicker prefs={colPrefs} onChange={setColPrefs} />}
         </div>
       </FilterBar>
 
+      {view === 'faceplates' && !isLoading && (
+        <FaceplateStack devices={filtered.filter((d) => !d.ssh_only)} snmpLeftOut={snmpFiltered.length + unifiFiltered.length} />
+      )}
+
       {/* Device table */}
-      {isLoading ? (
+      {view === 'faceplates' ? null : isLoading ? (
         <div className="flex items-center justify-center h-48" style={{ color: 'var(--ink-4)' }}>Loading…</div>
-      ) : filtered.length === 0 ? (
+      ) : filtered.length === 0 && snmpFiltered.length === 0 && unifiFiltered.length === 0 ? (
         <div className="card p-12 flex flex-col items-center gap-4 text-center">
           <div className="w-16 h-16 rounded-full flex items-center justify-center" style={{ background: 'var(--surface-2)' }}>
             <Router className="w-8 h-8" style={{ color: 'var(--ink-4)' }} />
@@ -560,11 +653,15 @@ export default function DevicesPage() {
             <BulkTagBar
               devices={selectedVisible}
               tags={allTags}
+              tagsStatus={tagsStatus}
               onClear={() => setSelected(new Set())}
               onChangeLogin={() => setBulkLoginOpen(true)}
               onChangePassword={selectedVisible.every((d) => adminIn(d.site_id)) ? () => setBulkPasswordOpen(true) : undefined}
             />
           )}
+          {/* MikroTik first, then other makes read over SNMP (#607), each with its own columns. */}
+          {filtered.length > 0 && (snmpFiltered.length > 0 || unifiFiltered.length > 0) && <GroupHeading label="MikroTik" count={filtered.length} />}
+          {filtered.length > 0 && (
           <div className="overflow-x-auto">
             <table className="w-full">
               <thead>
@@ -772,10 +869,10 @@ export default function DevicesPage() {
                                 onClick={() => syncMutation.mutate(device.id)}
                                 disabled={syncMutation.isPending}
                                 className="p-1.5 rounded transition-colors"
-                                style={{ color: 'var(--ink-4)' }}
+                                style={{ color: 'var(--ink-3)' }}
                                 title="Sync now"
                                 onMouseEnter={e => (e.currentTarget.style.color = 'var(--accent)')}
-                                onMouseLeave={e => (e.currentTarget.style.color = 'var(--ink-4)')}
+                                onMouseLeave={e => (e.currentTarget.style.color = 'var(--ink-3)')}
                               >
                                 <RefreshCw className={clsx('w-3.5 h-3.5', syncMutation.isPending && 'animate-spin')} />
                               </button>
@@ -789,10 +886,10 @@ export default function DevicesPage() {
                                   }}
                                   disabled={rebootMutation.isPending && rebootMutation.variables?.id === device.id}
                                   className="p-1.5 rounded transition-colors disabled:opacity-40"
-                                  style={{ color: 'var(--ink-4)' }}
+                                  style={{ color: 'var(--ink-3)' }}
                                   title="Reboot"
                                   onMouseEnter={e => (e.currentTarget.style.color = 'var(--warn)')}
-                                  onMouseLeave={e => (e.currentTarget.style.color = 'var(--ink-4)')}
+                                  onMouseLeave={e => (e.currentTarget.style.color = 'var(--ink-3)')}
                                 >
                                   <Power className="w-3.5 h-3.5" />
                                 </button>
@@ -800,10 +897,10 @@ export default function DevicesPage() {
                               <button
                                 onClick={() => setEditDevice(device)}
                                 className="p-1.5 rounded transition-colors"
-                                style={{ color: 'var(--ink-4)' }}
+                                style={{ color: 'var(--ink-3)' }}
                                 title="Edit device"
                                 onMouseEnter={e => (e.currentTarget.style.color = 'var(--ink-2)')}
-                                onMouseLeave={e => (e.currentTarget.style.color = 'var(--ink-4)')}
+                                onMouseLeave={e => (e.currentTarget.style.color = 'var(--ink-3)')}
                               >
                                 <Pencil className="w-3.5 h-3.5" />
                               </button>
@@ -817,17 +914,17 @@ export default function DevicesPage() {
                                   <button
                                     onClick={() => setDeleteConfirm(null)}
                                     className="text-[11px] px-1"
-                                    style={{ color: 'var(--ink-4)' }}
+                                    style={{ color: 'var(--ink-3)' }}
                                   >Cancel</button>
                                 </div>
                               ) : (
                                 <button
                                   onClick={() => setDeleteConfirm(device.id)}
                                   className="p-1.5 rounded transition-colors"
-                                  style={{ color: 'var(--ink-4)' }}
+                                  style={{ color: 'var(--ink-3)' }}
                                   title="Delete device"
                                   onMouseEnter={e => (e.currentTarget.style.color = 'var(--bad)')}
-                                  onMouseLeave={e => (e.currentTarget.style.color = 'var(--ink-4)')}
+                                  onMouseLeave={e => (e.currentTarget.style.color = 'var(--ink-3)')}
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -855,11 +952,16 @@ export default function DevicesPage() {
               </tbody>
             </table>
           </div>
+          )}
+          <SnmpDeviceGroup devices={snmpFiltered} topBorder={filtered.length > 0} />
+          <UnifiDeviceGroup devices={unifiFiltered} topBorder={filtered.length > 0 || snmpFiltered.length > 0} consoles={unifiConsoles} />
         </div>
       )}
 
+      {view === 'table' && <RemoteSitesCard canWrite={canWrite} onResume={(site) => setRemoteWizard({ resume: site })} />}
+
       {/* Discovered (unmanaged) MikroTik neighbors */}
-      {discoveredList.length > 0 && (
+      {view === 'table' && discoveredList.length > 0 && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-2">
             <Radar className="w-4 h-4" style={{ color: 'var(--warn)' }} />
@@ -953,7 +1055,7 @@ export default function DevicesPage() {
                     key={d.mac_address || d.address || i}
                     style={{
                       borderBottom: i < visibleDiscovered.length - 1 ? '1px solid var(--line-soft)' : 'none',
-                      opacity: d.duplicate_of_device_id != null ? 0.6 : 1,
+                      opacity: known(d) ? 0.6 : 1,
                     }}
                     onMouseEnter={e => (e.currentTarget.style.background = 'var(--surface-2)')}
                     onMouseLeave={e => (e.currentTarget.style.background = 'transparent')}
@@ -968,6 +1070,15 @@ export default function DevicesPage() {
                             title={`Matches managed device: ${d.duplicate_of_device_name ?? ''}`}
                           >
                             managed{d.duplicate_of_device_name ? ` · ${d.duplicate_of_device_name}` : ''}
+                          </span>
+                        )}
+                        {d.snmp_device_id != null && (
+                          <span
+                            className="mono text-[9.5px] uppercase tracking-wide px-[6px] py-[2px] rounded"
+                            style={{ background: 'var(--good-bg)', color: 'var(--good)' }}
+                            title={`Added over SNMP: ${d.snmp_device_name ?? ''}`}
+                          >
+                            SNMP{d.snmp_device_name ? ` · ${d.snmp_device_name}` : ''}
                           </span>
                         )}
                       </div>
@@ -993,7 +1104,8 @@ export default function DevicesPage() {
                       </span>
                     </td>
                     <td className="px-4 py-[11px]">
-                      {canWrite && d.duplicate_of_device_id == null && (() => {
+                      <div className="flex items-center justify-end gap-2">
+                      {canWrite && !known(d) && (() => {
                         // One action. The system has already seen the address
                         // and identity, so deciding new-versus-established is
                         // its job, not something to make the operator diagnose
@@ -1019,7 +1131,7 @@ export default function DevicesPage() {
                                 },
                               }
                             )}
-                            className="btn-primary text-[12px] py-[5px] px-3 flex items-center gap-1"
+                            className="btn-primary text-[12px] py-[5px] px-3 flex items-center gap-1 whitespace-nowrap"
                             title={cand?.recommendation.reasons.join(' · ')}
                           >
                             <ShieldQuestion className="w-3 h-3" />
@@ -1027,6 +1139,17 @@ export default function DevicesPage() {
                           </button>
                         );
                       })()}
+                      {snmpSites.length > 0 && !known(d) && d.address && (
+                        <button
+                          type="button"
+                          onClick={() => setSnmpAdd({ name: d.identity || '', address: d.address, role: /mikrotik/i.test(d.platform) ? 'switch' : 'other' })}
+                          className="btn-secondary text-[12px] py-[5px] px-3 whitespace-nowrap"
+                          title="For a device without the RouterOS API, such as a SwOS switch: read it over SNMP"
+                        >
+                          Add over SNMP
+                        </button>
+                      )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -1054,7 +1177,30 @@ export default function DevicesPage() {
         />
       )}
 
-      {showAddModal && (
+      {snmpAdd && (
+        <AddAnyDeviceModal
+          initialKind="snmp"
+          snmpInitial={snmpAdd}
+          onClose={() => setSnmpAdd(null)}
+          onSuccess={() => {
+            setSnmpAdd(null);
+            queryClient.invalidateQueries({ queryKey: ['devices-discovered'] });
+          }}
+        />
+      )}
+      {((showAddModal && !addPrefill) || addSnmpFromUrl) && (
+        <AddAnyDeviceModal
+          initialKind={addSnmpFromUrl ? 'snmp' : 'mikrotik'}
+          onClose={() => { setShowAddModal(false); closeAddSnmp(); }}
+          onSuccess={() => {
+            setShowAddModal(false);
+            closeAddSnmp();
+            queryClient.invalidateQueries({ queryKey: ['devices'] });
+            queryClient.invalidateQueries({ queryKey: ['devices-discovered'] });
+          }}
+        />
+      )}
+      {showAddModal && addPrefill && (
         <AddDeviceModal
           prefill={addPrefill}
           onClose={() => setShowAddModal(false)}
@@ -1064,6 +1210,10 @@ export default function DevicesPage() {
             queryClient.invalidateQueries({ queryKey: ['devices-discovered'] });
           }}
         />
+      )}
+
+      {remoteWizard && (
+        <ConnectRemoteSiteModal resume={remoteWizard.resume} onClose={() => setRemoteWizard(null)} />
       )}
 
       {bulkPasswordOpen && (

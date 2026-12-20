@@ -5,13 +5,14 @@
  * turns the result into React Flow nodes and edges and owns all styling.
  */
 import type {
-  TopologyDevice, TopologyLink, ExternalTopologyNode, TopologyNode, HandLink, HandLinkEnd, TopologyClient,
+  TopologyDevice, TopologyLink, ExternalTopologyNode, TopologyNode, HandLink, HandLinkEnd, TopologyClient, TopologyInternet, TopologySnmpDevice,
 } from '../types';
 import { resolveStpRoot, type BridgeInfo, type RootVerdict } from './stpRoot';
 import { layoutForest, DEFAULT_LAYOUT, type LayoutOptions } from './topologyLayout';
 import { portKind, linkKind, type PortKind } from './topologyPorts';
 import { wayUpParents, pickTops, deviceTier, type WayUp } from './topologyTiers';
 import { isNetworkGear } from './neighbourType';
+import { ROLE_KIND } from './snmpDevices';
 
 /** Upstream verdict as returned by /api/topology; resolved server-side. */
 export interface StpUpstream {
@@ -39,6 +40,12 @@ export interface StpDomainInfo {
 export interface GraphInput {
   devices: TopologyDevice[];
   externalNodes: ExternalTopologyNode[];
+  /** The internet above each SNMP gateway discovery put on the map: drawn as the top of its part. */
+  internet?: TopologyInternet[];
+  /** Neighbours that are SNMP or UniFi devices (#607, 1.2): named and iconed by their role, always shown. */
+  snmp?: TopologySnmpDevice[];
+  /** A UniFi device to the one it uplinks to, by node id, as its console says (1.2). */
+  unifiLinks?: { source: string; target: string }[];
   links: TopologyLink[];
   bridges: BridgeInfo[];
   upstreams: StpUpstream[];
@@ -54,7 +61,11 @@ export interface GraphInput {
   expandedClients: Set<string>;
   /** Open a device's clients into one group per VLAN first, rather than straight into clients (#296). */
   groupClientsByVlan?: boolean;
-  /** Positions someone arranged by hand, in pixels, by node id (#147). */
+  /**
+   * Positions someone arranged by hand, in pixels, by node id (#147). A client
+   * chip's or client card's is kept as an offset from what it hangs from,
+   * under `crel-<node id>` (#644), so it stays with its device wherever that goes.
+   */
   saved?: Record<string, { x: number; y: number }>;
   /** Discovered links hidden by hand, by link id (discussion #85). Left out before layout. */
   hidden?: Set<string>;
@@ -71,7 +82,7 @@ export interface GraphInput {
 
 export type LayoutDirection = 'down' | 'right';
 
-export type GraphNodeKind = 'device' | 'external' | 'manual' | 'clientGroup' | 'client';
+export type GraphNodeKind = 'device' | 'external' | 'manual' | 'clientGroup' | 'client' | 'internet';
 
 export interface GraphNode {
   id: string;
@@ -86,7 +97,7 @@ export interface GraphNode {
   parent?: string;
 }
 
-export type GraphEdgeKind = 'discovered' | 'hand' | 'client';
+export type GraphEdgeKind = 'discovered' | 'hand' | 'client' | 'internet';
 
 export interface GraphEdge {
   id: string;
@@ -98,6 +109,11 @@ export interface GraphEdge {
   label?: string;
   /** Spanning-tree role of a discovered cable, the more telling of its two ends. */
   role?: 'root' | 'designated' | 'blocked';
+  /**
+   * On a root cable, the end whose root port it is: the way up runs from there
+   * to the other end, so the line's flow is drawn that way, towards the root.
+   */
+  rootPortAt?: 'source' | 'target';
   /** For deleting: the hand-drawn link's id. */
   deleteId?: number;
   /** Not a cable: heard on a VLAN, VRRP, bridge or bond interface, or over a tunnel (#367). */
@@ -109,10 +125,14 @@ export interface GraphEdge {
    * label order. LLDP names the far end's bond; this gives the near end's (#367).
    */
   bonds?: [string | undefined, string | undefined];
-  /** From OSPF or IS-IS (#373, #564), and the adjacency is down. */
+  /** From OSPF or IS-IS (#373, #564) or a tunnel's settings (#627), and it's down. */
   down?: boolean;
-  /** Found by a routing protocol rather than neighbour discovery: 'OSPF' (#373) or 'IS-IS' (#564). */
-  ospf?: 'OSPF' | 'IS-IS';
+  /**
+   * Found by a routing protocol rather than neighbour discovery: 'OSPF' (#373)
+   * or 'IS-IS' (#564); or drawn from a tunnel's settings, by its kind:
+   * 'IPsec', 'WireGuard', 'EoIP' (#627).
+   */
+  ospf?: string;
 }
 
 export interface GraphOutput {
@@ -122,7 +142,22 @@ export interface GraphOutput {
   orphanCount: number;
   /** Discovered neighbours left out because they aren't network gear. */
   hiddenNeighbours?: number;
+  /** Every client chip that can be opened, for opening them all at once (#644). */
+  clientChips?: string[];
+  /** How many clients opening them all would show. */
+  clientCount?: number;
 }
+
+/**
+ * Where a client chip's or client card's place is saved: an offset from what
+ * it hangs from (#644), the device or the chip.
+ */
+export const clientOffsetKey = (nodeId: string) => `crel-${nodeId}`;
+/**
+ * A place saved on the map, before offsets, this far from what it hangs from
+ * was left behind when that moved: laid out afresh instead.
+ */
+const MAX_OLD_OFFSET = 3000;
 
 /** Pixel size of one layout slot and row. */
 export const SLOT_W = 240;
@@ -135,6 +170,9 @@ export const ROW_H = 150;
  */
 export const LR_COL_W = 340;
 export const LR_SLOT_H = 150;
+/** Room a card needs: two cards nearer than this overlap. */
+const CARD_W = SLOT_W - 24;
+const CARD_H = 110;
 const LR_LAYOUT: LayoutOptions = { ...DEFAULT_LAYOUT, maxRow: 12, leafRow: 8, shelfGap: 0.3, aspect: 0.5, slotToRow: LR_SLOT_H / LR_COL_W };
 
 export const nodeId = {
@@ -142,6 +180,8 @@ export const nodeId = {
   manual: (id: number) => `node-${id}`,
   clientGroup: (deviceId: number | string) => `clients-${deviceId}`,
   client: (mac: string) => `client-${mac}`,
+  /** The internet above a gateway neighbour. */
+  internet: (extId: string) => `internet-${extId}`,
 };
 
 /** The map node an end of a hand-drawn link refers to. */
@@ -193,10 +233,11 @@ export function buildTopologyGraph(input: GraphInput): GraphOutput {
   // One linked by hand is someone's interest and stays; one typed by hand
   // follows that type.
   let hiddenNeighbours = 0;
+  const snmpBy = new Map((input.snmp ?? []).map((x) => [x.extId, x]));
   if (input.networkGearOnly) {
     const handEnds = new Set(handLinks.flatMap((hl) => [endId(hl.a), endId(hl.b)]));
     const before = externalNodes.length;
-    externalNodes = externalNodes.filter((e) => handEnds.has(e.id) || isNetworkGear(e, input.neighbourOverrides?.[e.id]?.kind));
+    externalNodes = externalNodes.filter((e) => handEnds.has(e.id) || snmpBy.has(e.id) || isNetworkGear(e, input.neighbourOverrides?.[e.id]?.kind));
     hiddenNeighbours = before - externalNodes.length;
   }
   const manualById = new Map(nodes.map((n) => [nodeId.manual(n.id), n]));
@@ -231,6 +272,17 @@ export function buildTopologyGraph(input: GraphInput): GraphOutput {
   const hidden = input.hidden ?? new Set<string>();
   // The same pair heard again over VLANs or VRRP is one line with a count (#367).
   let cables: Omit<GraphEdge, 'parallel'>[] = foldLogical(mergeCables(discovered, farEnd).filter((c) => !hidden.has(c.id)));
+  // A UniFi device's uplink, as its console reports it (1.2): no port, and
+  // not where discovery already drew a cable between the two.
+  {
+    const ends = new Set(externalNodes.map((e) => e.id));
+    const drawn = new Set(cables.map((c) => [c.source, c.target].sort().join('|')));
+    for (const u of input.unifiLinks ?? []) {
+      const id = `unifi-${u.source}-${u.target}`;
+      if (!ends.has(u.source) || !ends.has(u.target) || hidden.has(id) || drawn.has([u.source, u.target].sort().join('|'))) continue;
+      cables.push({ id, kind: 'discovered', source: u.source, target: u.target, label: 'UniFi uplink' });
+    }
+  }
 
   // ── Computers that speak LLDP, grouped under their switch (#367) ─────────
   // A neighbour with no name and no capabilities is an end host. Two or more
@@ -294,13 +346,37 @@ export function buildTopologyGraph(input: GraphInput): GraphOutput {
   for (const hl of handLinks) connect(endId(hl.a), endId(hl.b));
   if (hidden.size) {
     const reached = new Set([...cables.flatMap((c) => [c.source, c.target]), ...handLinks.flatMap((hl) => [endId(hl.a), endId(hl.b)])]);
-    for (const e of externalNodes) if (!reached.has(e.id)) adj.delete(e.id);
-    externalNodes = externalNodes.filter((e) => reached.has(e.id));
+    // An SNMP device stays even with its links hidden: it's on the map on its own (#607).
+    for (const e of externalNodes) if (!reached.has(e.id) && !snmpBy.has(e.id)) adj.delete(e.id);
+    externalNodes = externalNodes.filter((e) => reached.has(e.id) || snmpBy.has(e.id));
+  }
+
+  // ── The internet, above the site's SNMP gateway ──────────────────────────
+  // Only where discovery put the gateway on the map: the line from it to the
+  // internet is its WAN, named by the interfaces it has a public address on.
+  const internetNodes: GraphNode[] = [];
+  const internetEdges: GraphEdge[] = [];
+  /** Internet node → the gateway under it, for placing it over an arranged map. */
+  const internetOver = new Map<string, string>();
+  for (const i of input.internet ?? []) {
+    const id = nodeId.internet(i.extId);
+    if (!adj.has(i.extId) || adj.has(id)) continue;
+    ensure(id); connect(id, i.extId);
+    internetOver.set(id, i.extId);
+    internetNodes.push({ id, kind: 'internet', x: 0, y: 0, data: { gateway: i.gateway, ok: i.ok, wan: i.wan, sourceId: i.sourceId, unifiId: i.unifiId } });
+    const ifaces = i.wan.map((w) => w.iface).filter((n): n is string => !!n);
+    internetEdges.push({
+      id: `inetedge-${i.extId}`, kind: 'internet', source: id, target: i.extId, parallel: 0,
+      label: ifaces.length ? ifaces.join(' · ') : undefined,
+      ...(i.wan.length && i.wan.every((w) => w.up === false) ? { down: true } : {}),
+    });
   }
 
   // ── Clients hang off the device they connect through ─────────────────────
   const clientNodes: GraphNode[] = [];
   const clientEdges: GraphEdge[] = [];
+  const clientChips: string[] = [];
+  let clientCount = 0;
   if (clients) {
     // A client learned on a port facing an unmanaged neighbour is behind that
     // neighbour, so it hangs there rather than on the switch that saw it.
@@ -332,7 +408,8 @@ export function buildTopologyGraph(input: GraphInput): GraphOutput {
         data: { deviceId: dev, count: list.length, wireless: list.filter((c) => c.wireless).length, expanded: open },
       });
       clientEdges.push({ id: `cgedge-${dev}`, kind: 'client', source: dev, target: group, parallel: 0 });
-      if (!open) continue;
+      clientChips.push(dev);
+      clientCount += list.length;
       const hang = (parent: string, members: TopologyClient[]) => {
         for (const c of members) {
           const id = nodeId.client(c.mac);
@@ -350,8 +427,11 @@ export function buildTopologyGraph(input: GraphInput): GraphOutput {
         if (!byVlan.has(k)) byVlan.set(k, []);
         byVlan.get(k)!.push(c);
       }
-      if (!input.groupClientsByVlan || byVlan.size < 2) { hang(group, list); continue; }
+      const vlanChips = input.groupClientsByVlan && byVlan.size >= 2;
       const order = [...byVlan.keys()].sort((a, b) => (a === 'No VLAN' ? 1 : b === 'No VLAN' ? -1 : a.localeCompare(b, undefined, { numeric: true })));
+      if (vlanChips) for (const label of order) clientChips.push(`${group}:vlan:${label}`);
+      if (!open) continue;
+      if (!vlanChips) { hang(group, list); continue; }
       for (const label of order) {
         const members = byVlan.get(label)!;
         const vg = `${group}:vlan:${label}`;
@@ -381,6 +461,7 @@ export function buildTopologyGraph(input: GraphInput): GraphOutput {
   const stpRoots = new Set<string>();
   const notes = new Map<string, string>();
 
+  const unifiChildren = new Set((input.unifiLinks ?? []).map((l) => l.target));
   const pickRoot = (comp: string[]): string => {
     const managed = comp.filter((id) => deviceIds.has(id));
     let root: string | null = null;
@@ -393,7 +474,8 @@ export function buildTopologyGraph(input: GraphInput): GraphOutput {
       const inComp = new Set(comp);
       let bestScore = -1;
       for (const id of comp) {
-        const score = (deviceIds.has(id) ? 1000 : 0) + [...(adj.get(id) || [])].filter((x) => inComp.has(x)).length;
+        // A UniFi device with an uplink in the same part hangs below it.
+        const score = (deviceIds.has(id) ? 1000 : 0) + (unifiChildren.has(id) ? 0 : 100) + [...(adj.get(id) || [])].filter((x) => inComp.has(x)).length;
         if (score > bestScore) { root = id; bestScore = score; }
       }
     }
@@ -460,7 +542,8 @@ export function buildTopologyGraph(input: GraphInput): GraphOutput {
     // Where someone added the Internet, their modem, firewall or a router the
     // manager doesn't manage, that's the top, and everything hangs below it.
     // A neighbour discovery found, told what it really is (#260), counts too.
-    const edgeRank = (id: string) => EDGE_KINDS.indexOf(manualById.get(id)?.kind ?? overrideKind.get(id) ?? '');
+    // The internet above an SNMP gateway counts as one drawn by hand.
+    const edgeRank = (id: string) => (internetOver.has(id) ? 0 : EDGE_KINDS.indexOf(manualById.get(id)?.kind ?? overrideKind.get(id) ?? ''));
     const edge = comp.filter((id) => edgeRank(id) >= 0).sort((a, b) => edgeRank(a) - edgeRank(b) || a.localeCompare(b))[0];
     const deviceTops = !edge && upParent ? pickTops(comp.filter((id) => deviceIds.has(id)), compParent, tierOf, before) : [];
     for (const t of deviceTops) if (tierOf(t) === 0) gateways.add(t);
@@ -580,24 +663,81 @@ export function buildTopologyGraph(input: GraphInput): GraphOutput {
   // place but a saved parent goes where the layout would put it relative to
   // that parent, so a new switch or an opened client list appears next to what
   // it hangs from. Anything else unsaved goes below the arranged part.
-  const saved = Object.fromEntries(Object.entries(input.saved ?? {}).filter(([id]) => !chipHosts.has(id)));
+  // Client chips and client cards go by their offset from what they hang
+  // from (#644), never a place on the map: one saved at a place stayed there
+  // when its device moved, and could open far off screen.
+  const relIds = new Set(clientNodes.map((c) => c.id));
+  const allSaved = new Map(Object.entries(input.saved ?? {}));
+  const saved = Object.fromEntries([...allSaved]
+    .filter(([id]) => !chipHosts.has(id) && !relIds.has(id) && !id.startsWith('crel-')));
+  const savedAt = new Map(Object.entries(saved));
   for (const t of trees) for (const [p, kids] of t.children) for (const k of kids) parentOf.set(k, p);
+  const relOffset = new Map<string, { x: number; y: number }>();
+  for (const id of relIds) {
+    const parent = parentOf.get(id);
+    const off = allSaved.get(clientOffsetKey(id));
+    if (off) { relOffset.set(id, off); continue; }
+    // One saved before 1.2.0-beta.62 at a place: an offset from where what it
+    // hangs from was saved, unless that's so far it was left behind.
+    const old = allSaved.get(id);
+    const from = parent ? allSaved.get(parent) : undefined;
+    if (old && from && Math.abs(old.x - from.x) <= MAX_OLD_OFFSET && Math.abs(old.y - from.y) <= MAX_OLD_OFFSET) {
+      relOffset.set(id, { x: old.x - from.x, y: old.y - from.y });
+    }
+  }
   const placed = new Map<string, { x: number; y: number }>();
-  const savedVals = Object.values(saved);
+  // Only what's on the map: places saved for cards not shown (closed clients,
+  // gone neighbours) pushed everything unsaved down past them.
+  const savedVals = [...savedAt].filter(([id]) => adj.has(id)).map(([, v]) => v);
   const anySaved = savedVals.length > 0;
   const belowY = anySaved ? Math.max(...savedVals.map((v) => v.y)) + ROW_H * 1.5 : 0;
   const unsavedTop = (() => {
     const ys = [...adj.keys()].filter((id) => !saved[id]).map((id) => auto(id).y);
     return ys.length ? Math.min(...ys) : 0;
   })();
+  // Cards an unsaved card mustn't land on: every saved card, and each card
+  // placed before it. Saved places are kept from an older map, so the layout's
+  // offsets no longer fit around them once the map changes (a neighbour hidden,
+  // a device added), and a card could sit exactly on one arranged by hand.
+  const cardIds = new Set([
+    ...deviceIds, ...externalNodes.filter((e) => !chipHosts.has(e.id)).map((e) => e.id), ...nodes.map((n) => nodeId.manual(n.id)),
+    ...internetOver.keys(),
+  ]);
+  const takenCards = new Map(Object.entries(saved).filter(([id]) => cardIds.has(id)));
+  const overlaps = (id: string, at: { x: number; y: number }) => [...takenCards].some(([other, q]) =>
+    other !== id && Math.abs(q.x - at.x) < CARD_W && Math.abs(q.y - at.y) < CARD_H);
+  /** The nearest free place along the card's row: sideways down the map, down it left to right. */
+  const freeSpot = (id: string, at: { x: number; y: number }) => {
+    if (!cardIds.has(id) || !overlaps(id, at)) return at;
+    const step = lr ? { x: 0, y: LR_SLOT_H } : { x: SLOT_W, y: 0 };
+    for (let k = 1; k <= 24; k++) {
+      for (const dir of [1, -1]) {
+        const tryAt = { x: at.x + dir * k * step.x, y: at.y + dir * k * step.y };
+        if (!overlaps(id, tryAt)) return tryAt;
+      }
+    }
+    return at;
+  };
   const resolve = (id: string, depth = 0): { x: number; y: number } => {
     const hit = placed.get(id);
     if (hit) return hit;
     let out: { x: number; y: number };
+    const off = relOffset.get(id);
+    const offParent = off ? parentOf.get(id) : undefined;
     if (saved[id]) out = saved[id];
-    else {
+    else if (off && offParent && depth < 64) {
+      const pp = resolve(offParent, depth + 1);
+      out = { x: pp.x + off.x, y: pp.y + off.y };
+    } else {
       const parent = parentOf.get(id);
-      if (parent && depth < 64 && hasSavedAncestor(parent)) {
+      // The internet goes above its gateway wherever that was put: it's the
+      // top of the tree, so it has no parent to go by.
+      const under = internetOver.get(id);
+      if (under && !parent && depth < 64 && hasSavedAncestor(under)) {
+        const pu = resolve(under, depth + 1);
+        const a = auto(id); const au = auto(under);
+        out = { x: pu.x + (a.x - au.x), y: pu.y + (a.y - au.y) };
+      } else if (parent && depth < 64 && hasSavedAncestor(parent)) {
         const pp = resolve(parent, depth + 1);
         const a = auto(id); const ap = auto(parent);
         out = { x: pp.x + (a.x - ap.x), y: pp.y + (a.y - ap.y) };
@@ -605,8 +745,10 @@ export function buildTopologyGraph(input: GraphInput): GraphOutput {
         const a = auto(id);
         out = { x: a.x, y: belowY + (a.y - unsavedTop) };
       } else out = auto(id);
+      if (anySaved) out = freeSpot(id, out);
     }
     placed.set(id, out);
+    if (cardIds.has(id)) takenCards.set(id, out);
     return out;
   };
   function hasSavedAncestor(id: string): boolean {
@@ -627,14 +769,23 @@ export function buildTopologyGraph(input: GraphInput): GraphOutput {
     }),
     ...externalNodes.map((e) => {
       const o = input.neighbourOverrides?.[e.id];
+      // An SNMP device (#607) goes by its own name and its role's icon, unless named or typed by hand.
+      const sn = snmpBy.get(e.id);
+      const name = o?.name || sn?.name || null;
       return { id: e.id, kind: 'external' as const, ...pos(e.id),
-        data: { ...e, ...(o?.name ? { name: o.name, discoveredName: e.name } : {}), overrideKind: o?.kind ?? null, ...(chipHosts.has(e.id) ? { inChip: true } : {}) } as Record<string, unknown> };
+        data: {
+          ...e, ...(name && name !== e.name ? { name, discoveredName: e.name } : {}),
+          overrideKind: o?.kind ?? (sn ? ROLE_KIND[sn.role] : null),
+          ...(sn ? { snmp: { sourceId: sn.sourceId, unifiId: sn.unifiId, role: sn.role, ok: sn.ok, quiet: sn.quiet } } : {}),
+          ...(chipHosts.has(e.id) ? { inChip: true } : {}),
+        } as Record<string, unknown> };
     }),
     ...nodes.map((n) => {
       const id = nodeId.manual(n.id);
       return { id, kind: 'manual' as const, ...pos(id), data: { ...n, orphan: loose.includes(id) } as Record<string, unknown> };
     }),
     ...clientNodes.map((c) => ({ ...c, ...pos(c.id) })),
+    ...internetNodes.map((n) => ({ ...n, ...pos(n.id) })),
   ].map((n) => {
     const parent = parentOf.get(n.id);
     const withParent = parent && !parent.startsWith(VIRTUAL_TOP) ? { ...n, parent } : n;
@@ -666,14 +817,18 @@ export function buildTopologyGraph(input: GraphInput): GraphOutput {
   }
   for (const e of clientEdges) edges.push(e);
   for (const e of hostChipEdges) edges.push(e);
+  for (const e of internetEdges) edges.push({ ...e, parallel: nextParallel(e.source, e.target) });
 
   const orphanCount = devices.filter((d) => !hasEdge.has(nodeId.device(d.id)) && loose.includes(nodeId.device(d.id))).length;
-  return { nodes: outNodes, edges, orphanCount, hiddenNeighbours };
+  return { nodes: outNodes, edges, orphanCount, hiddenNeighbours, clientChips, clientCount };
 }
 
-/** The protocol a link came from, when a routing adjacency drew it (#373, #564). */
-const routingLink = (t: string | null | undefined): 'OSPF' | 'IS-IS' | undefined =>
-  t === 'ospf' ? 'OSPF' : t === 'isis' ? 'IS-IS' : undefined;
+/**
+ * What drew a link other than neighbour discovery: a routing adjacency
+ * (#373, #564), or a tunnel's settings (#627), named by its kind.
+ */
+const routingLink = (t: string | null | undefined, platform?: string | null): string | undefined =>
+  t === 'ospf' ? 'OSPF' : t === 'isis' ? 'IS-IS' : t === 'tunnel' ? (platform || 'Tunnel') : undefined;
 
 /**
  * One edge per cable. Each end of a cable reports it (A sees B on ether5, B sees
@@ -685,8 +840,12 @@ export function mergeCables(
   discovered: TopologyLink[],
   farEnd: Map<number, string>,
 ): Omit<GraphEdge, 'parallel'>[] {
-  interface Cable { a: string; b: string; aPort?: string; bPort?: string; aType?: string; bType?: string; aBond?: string; bBond?: string; roles: string[]; ids: number[]; ospf?: 'OSPF' | 'IS-IS'; down?: boolean }
+  interface Cable { a: string; b: string; aPort?: string; bPort?: string; aType?: string; bType?: string; aBond?: string; bBond?: string; roles: string[]; protocol?: string; rootAt?: 'a' | 'b' | 'both'; ids: number[]; ospf?: string; down?: boolean; settings?: boolean }
   const cables: Cable[] = [];
+  // A root report is the reporting port's role, unless the server merged both
+  // ends' reports into this row: then root_end says which end it was.
+  const rootSide = (l: TopologyLink, fromSide: 'a' | 'b'): 'a' | 'b' | 'both' =>
+    l.root_end === 'both' ? 'both' : l.root_end === 'to' ? (fromSide === 'a' ? 'b' : 'a') : fromSide;
   for (const l of discovered) {
     const dst = farEnd.get(l.id);
     if (!l.from_device_id || !dst) continue;
@@ -695,12 +854,21 @@ export function mergeCables(
     const toPort = l.to_interface || undefined;
     const fromType = l.from_interface_type || undefined;
     const fromBond = l.from_interface_bond || undefined;
+    // A tunnel's settings (#627) name its own interface: it's the same line
+    // only as a report on that interface, never folded into a cable.
+    const fromSettings = l.link_type === 'tunnel';
     const same = cables.find((c) => {
+      if (fromSettings || c.settings) return !!fromPort && ((c.a === src && c.b === dst && c.aPort === fromPort) || (c.a === dst && c.b === src && c.bPort === fromPort));
       if (c.a === src && c.b === dst) {
         // The same end reported twice (LLDP and MNDP on one port).
         return !fromPort || !c.aPort || c.aPort === fromPort;
       }
       if (c.a === dst && c.b === src) {
+        // The server pairs LLDP with CDP only on complete port evidence.
+        // Don't undo that decision by treating a missing port as a wildcard.
+        const mixed = (c.protocol === 'lldp' && l.link_type === 'cdp')
+          || (c.protocol === 'cdp' && l.link_type === 'lldp');
+        if (mixed && !(fromPort?.trim() && toPort?.trim() && c.aPort?.trim() && c.bPort?.trim())) return false;
         // The other end: its ports must agree with this report where both are known.
         const portsAgree = (!fromPort || !c.bPort || c.bPort === fromPort) && (!toPort || !c.aPort || c.aPort === toPort);
         return portsAgree;
@@ -710,11 +878,18 @@ export function mergeCables(
     if (same) {
       if (same.a === src) { same.aPort ??= fromPort; same.bPort ??= toPort; same.aType ??= fromType; same.aBond ??= fromBond; } else { same.bPort ??= fromPort; same.aPort ??= toPort; same.bType ??= fromType; same.bBond ??= fromBond; }
       if (l.stp_role) same.roles.push(l.stp_role);
+      if (l.stp_role === 'root') {
+        const side = rootSide(l, same.a === src ? 'a' : 'b');
+        same.rootAt = same.rootAt && same.rootAt !== side ? 'both' : side;
+      }
       same.ids.push(l.id);
       if (routingLink(l.link_type) && l.link_state === 'down') same.down = true;
+      if (!same.ospf && routingLink(l.link_type, l.neighbor_platform)) same.ospf = routingLink(l.link_type, l.neighbor_platform);
     } else {
-      cables.push({ a: src, b: dst, aPort: fromPort, bPort: toPort, aType: fromType, aBond: fromBond, roles: l.stp_role ? [l.stp_role] : [], ids: [l.id],
-        ...(routingLink(l.link_type) ? { ospf: routingLink(l.link_type), down: l.link_state === 'down' } : {}) });
+      cables.push({ a: src, b: dst, aPort: fromPort, bPort: toPort, aType: fromType, aBond: fromBond, roles: l.stp_role ? [l.stp_role] : [], protocol: l.link_type, ids: [l.id],
+        ...(fromSettings ? { settings: true } : {}),
+        ...(l.stp_role === 'root' ? { rootAt: rootSide(l, 'a') } : {}),
+        ...(routingLink(l.link_type) ? { ospf: routingLink(l.link_type, l.neighbor_platform), down: l.link_state === 'down' } : {}) });
     }
   }
   const used = new Map<string, number>();
@@ -734,6 +909,8 @@ export function mergeCables(
     const kind: PortKind = linkKind(portKind(c.aPort, c.aType), portKind(c.bPort, c.bType));
     return {
       id, kind: 'discovered' as const, source: c.a, target: c.b, label: ports || undefined, role,
+      // Both ends calling it their root port can't be told apart: no direction.
+      ...(role === 'root' && (c.rootAt === 'a' || c.rootAt === 'b') ? { rootPortAt: c.rootAt === 'a' ? 'source' as const : 'target' as const } : {}),
       ...(kind !== 'physical' ? { logical: kind } : {}),
       ...(c.ospf ? { ospf: c.ospf, ...(c.down ? { down: true } : {}) } : {}),
       ...(c.aBond || c.bBond ? { bonds: (c.aPort && c.bPort ? [c.aBond, c.bBond] : [c.aPort ? c.aBond : c.bBond, undefined]) as [string | undefined, string | undefined] } : {}),

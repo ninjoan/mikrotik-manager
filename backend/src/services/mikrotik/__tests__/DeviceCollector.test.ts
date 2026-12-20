@@ -345,23 +345,23 @@ describe('legacy wireless security', () => {
 
   it('creates the security profile first, then the SSID already pointing at it', async () => {
     const { collector, calls } = legacy({});
-    await collector.addWirelessInterface({ name: 'wlan2', ssid: 'Office', passphrase: 'correct-horse', 'authentication-types': 'wpa2-psk' });
+    await collector.addWirelessInterface({ name: 'wlan2', 'master-interface': 'wlan1', ssid: 'Office', passphrase: 'correct-horse', 'authentication-types': 'wpa2-psk' });
     const add = calls.find((c) => c.cmd === '/interface/wireless/security-profiles/add')!;
     expect(add.params).toMatchObject({ name: 'mtm-wlan2', mode: 'dynamic-keys', 'authentication-types': 'wpa2-psk', 'wpa2-pre-shared-key': 'correct-horse' });
     const iface = calls.find((c) => c.cmd === '/interface/wireless/add')!;
-    expect(iface.params).toEqual({ name: 'wlan2', ssid: 'Office', 'security-profile': 'mtm-wlan2' });
+    expect(iface.params).toEqual({ name: 'wlan2', 'master-interface': 'wlan1', ssid: 'Office', 'security-profile': 'mtm-wlan2' });
     expect(cmds(calls).indexOf('/interface/wireless/security-profiles/add')).toBeLessThan(cmds(calls).indexOf('/interface/wireless/add'));
   });
 
   it('creates nothing when the network cannot be secured', async () => {
     const { collector, calls } = legacy({}, { '/interface/wireless/security-profiles/add': new Error('failure: not allowed') });
-    await expect(collector.addWirelessInterface({ name: 'wlan2', ssid: 'Office', passphrase: 'correct-horse' })).rejects.toThrow('not allowed');
+    await expect(collector.addWirelessInterface({ name: 'wlan2', 'master-interface': 'wlan1', ssid: 'Office', passphrase: 'correct-horse' })).rejects.toThrow('not allowed');
     expect(cmds(calls)).not.toContain('/interface/wireless/add');
   });
 
   it('refuses WPA3 rather than quietly downgrading it', async () => {
     const { collector, calls } = legacy({});
-    await expect(collector.addWirelessInterface({ name: 'wlan2', ssid: 'Office', passphrase: 'correct-horse', 'authentication-types': 'wpa3-psk' }))
+    await expect(collector.addWirelessInterface({ name: 'wlan2', 'master-interface': 'wlan1', ssid: 'Office', passphrase: 'correct-horse', 'authentication-types': 'wpa3-psk' }))
       .rejects.toThrow(/only wpa-psk and wpa2-psk/);
     expect(cmds(calls)).not.toContain('/interface/wireless/add');
   });
@@ -370,8 +370,14 @@ describe('legacy wireless security', () => {
     const { collector, calls } = legacy(
       { '/interface/wireless/security-profiles/print': [{ '.id': '*9', name: 'mtm-wlan2' }] },
       { '/interface/wireless/add': new Error('failure: bad master') });
-    await expect(collector.addWirelessInterface({ name: 'wlan2', ssid: 'Office', passphrase: 'correct-horse' })).rejects.toThrow('bad master');
+    await expect(collector.addWirelessInterface({ name: 'wlan2', 'master-interface': 'wlan1', ssid: 'Office', passphrase: 'correct-horse' })).rejects.toThrow('bad master');
     expect(calls).toContainEqual({ cmd: '/interface/wireless/security-profiles/remove', params: { '.id': '*9' } });
+  });
+
+  it('refuses an SSID with no radio to go on', async () => {
+    const { collector, calls } = legacy({});
+    await expect(collector.addWirelessInterface({ name: 'wlan2', ssid: 'Office', passphrase: 'correct-horse' })).rejects.toThrow(/radio/);
+    expect(calls).toEqual([]);
   });
 
   it('applies a new passphrase through the interface\'s own profile, never a shared one', async () => {
@@ -1074,7 +1080,7 @@ describe('collecting tunnels', () => {
     expect(off.params).toEqual([9310, []]);
   });
 
-  it('stores VPN users from the PPP sessions it read, not PPPoE subscribers (Discussion #486)', async () => {
+  it('stores VPN users and PPPoE subscribers from the PPP sessions it read (Discussions #486, #507)', async () => {
     const replies = empty();
     replies[3] = { rows: [
       { '.id': '*1', name: 'cust1', service: 'pppoe', address: '100.64.0.10' },
@@ -1083,8 +1089,8 @@ describe('collecting tunnels', () => {
     const { calls } = await run(replies);
     const insert = calls.find((c) => c.sql.includes('INSERT INTO clients'))!;
     const rows = JSON.parse(insert.params[1] as string) as { key: string; name: string; ip: string; vpn: { service: string } }[];
-    expect(rows.map((r) => [r.name, r.ip, r.vpn.service])).toEqual([['anna', '10.9.0.10', 'l2tp']]);
-    expect(rows[0].key).toMatch(/^vpn-[0-9a-f]{13}$/);
+    expect(rows.map((r) => [r.name, r.ip, r.vpn.service])).toEqual([['cust1', '100.64.0.10', 'pppoe'], ['anna', '10.9.0.10', 'l2tp']]);
+    expect(rows.every((r) => /^vpn-[0-9a-f]{13}$/.test(r.key))).toBe(true);
   });
 
   it('keeps what was stored when a read fails for another reason', async () => {
@@ -1403,5 +1409,55 @@ describe('setInterfaceUntaggedVlan', () => {
     const { collector, writes } = bridgeModel();
     expect(await collector.setInterfaceUntaggedVlan('wifi2', 13)).toEqual({ inBridge: false, notRemoved: [] });
     expect(writes).toEqual([]);
+  });
+});
+
+describe('wifi interface running (#634)', () => {
+  const norm = (raw: Record<string, string>) =>
+    (new DeviceCollector(testDevice) as unknown as { normalizeWifiInterface(r: Record<string, string>): Record<string, string> }).normalizeWifiInterface(raw);
+
+  it('counts a radio on the air with no clients as running', () => {
+    expect(norm({ name: 'wifi2', running: 'false', inactive: 'false' }).running).toBe('true');
+  });
+
+  it('counts an inactive radio as not running', () => {
+    expect(norm({ name: 'wifi2', running: 'false', inactive: 'true' }).running).toBe('false');
+  });
+
+  it('keeps running as it is when there is no inactive field', () => {
+    expect(norm({ name: 'wlan1', running: 'true' }).running).toBe('true');
+  });
+});
+
+describe('port VLAN on a bridge running MVRP (#637)', () => {
+  /** A collector whose device answers from `bridge` and records what's written. */
+  function fake(mvrp: string) {
+    const calls: [string, Record<string, string>][] = [];
+    const c = new DeviceCollector(testDevice);
+    (c as unknown as { client: unknown }).client = {
+      execute: async (cmd: string, params: Record<string, string> = {}) => {
+        calls.push([cmd, params]);
+        if (cmd === '/interface/bridge/port/print') return [{ '.id': '*1', interface: 'ether5', bridge: 'bridge' }];
+        if (cmd === '/interface/bridge/print') return [{ name: 'bridge', mvrp }];
+        if (cmd === '/interface/bridge/vlan/print') return [];
+        return [];
+      },
+    };
+    return { c, calls };
+  }
+
+  it('sets only the PVID and leaves the VLAN table to MVRP', async () => {
+    const { c, calls } = fake('true');
+    const r = await c.setPortVlanConfig('ether5', 30, [], [30], 'access');
+    expect(r).toMatchObject({ mvrp: true });
+    expect(calls.find(([cmd]) => cmd === '/interface/bridge/port/set')?.[1]).toMatchObject({ pvid: '30' });
+    expect(calls.some(([cmd]) => cmd === '/interface/bridge/vlan/add')).toBe(false);
+  });
+
+  it('adds the VLAN to the table on a bridge without MVRP', async () => {
+    const { c, calls } = fake('false');
+    const r = await c.setPortVlanConfig('ether5', 30, [], [30], 'access');
+    expect(r.mvrp).toBeUndefined();
+    expect(calls.find(([cmd]) => cmd === '/interface/bridge/vlan/add')?.[1]).toMatchObject({ 'vlan-ids': '30', untagged: 'ether5' });
   });
 });

@@ -2,8 +2,8 @@
 
 [← Documentation index](README.md)
 
-Configuration backups for every device, on demand or on a schedule, with the tools to
-find, read and compare them.
+Open **Operations → Backups** to find, read and compare device configuration backups.
+You can take backups on demand or on a schedule.
 
 ## What a backup actually is
 
@@ -17,6 +17,9 @@ and comparing them is possible at all.
 
 It also means a backup does **not** capture things `/export` omits: user passwords,
 certificates and files on disk. A `.rsc` restores a configuration, not a device.
+
+For that, MTM can also save RouterOS's own binary backup, next to the `.rsc` or instead of it.
+See [Binary backups](#binary-backups).
 
 ### Large configurations
 
@@ -65,7 +68,7 @@ count was shown. **Sync config** does the same.
 By default RouterOS v7 also leaves out Wi-Fi keys, VPN and PPP secrets, WireGuard private
 keys and SNMP communities, so a restore brings back the configuration without them.
 
-**Settings → General → Include passwords and keys in backups** (admins only, off by default)
+**Settings → Device Backups → Include passwords and keys in backups** (admins only, off by default)
 adds them, using `/export compact show-sensitive`. A backup that holds them:
 
 - is **encrypted on disk** with `ENCRYPTION_KEY`, the same key that protects device logins
@@ -91,6 +94,46 @@ version is known.
 !!! warning "Keep ENCRYPTION_KEY safe"
     An encrypted backup can only be read with the key it was written under (or an older key
     still configured for rotation). Lose the key and those backups can't be read.
+
+## Binary backups
+
+**Settings → Device Backups → Backup format** chooses what a backup makes (#641):
+
+- **RSC export**: the `.rsc` script only, as before. This is the default.
+- **RSC and binary**: the `.rsc`, plus RouterOS's own `.backup` file.
+- **Binary only**: just the `.backup` file.
+
+A site or a device can choose differently: under **Polling and Backups** on the site, or on
+the device's Overview. The format applies to every backup: **Create Backup**, scheduled
+backups, **Backup all** and the backup before a firmware upgrade. Config History snapshots stay
+`.rsc` only, since they exist to be compared.
+
+A binary backup brings the same router back exactly, users, certificates and all, which a
+`.rsc` can't. It's also only good for that router, or the same model, and you can't read
+it. MTM runs `/system backup save` over SSH, copies the file off the router with SFTP, then
+deletes it from the router. The file name on the router is `mtm-binary-<12 hex digits>.backup`.
+This needs SSH even where `.rsc` backups go [over the API](#devices-with-ssh-off), and the SSH
+user needs the sensitive and ftp policies as well as read and write.
+
+In the Backups list a binary backup has a **Binary** badge. Since it holds the whole
+configuration, it's always encrypted on disk and only admins can download it, like a backup
+with [passwords and keys](#passwords-and-keys). You can't preview, compare or restore it from
+MTM. To restore it, download it, upload it to the router in **Files**, then load it in
+**System → Backup**. The router reboots with that configuration.
+
+With **RSC and binary**, each is tried even if the other fails. If one fails, the backup is
+reported as failed and the message says which one was saved.
+
+### Binary backup password
+
+Set a **Binary backup password** under the format, and RouterOS encrypts each binary backup
+with it (AES-SHA256). Without one, RouterOS doesn't encrypt the file, though MTM still keeps it
+encrypted on disk. The badge says **Binary · password** when a backup was saved with it.
+
+You need the password to load the backup, so keep it somewhere outside MTM too. MTM never
+shows it again once it's set. Changing it only affects new backups, so an older backup still
+needs the password it was saved with. Removing it makes new backups without a password. The
+password is stored encrypted with `ENCRYPTION_KEY`, and key rotation covers it.
 
 ## Finding one
 
@@ -118,7 +161,7 @@ backup at all, or when neither a backup nor a successful check happened in the l
 The check is an export, and an export logs in over SSH, so it shows in the device's log
 every interval. RouterOS logs every configuration change (`address added by admin`,
 `filter rule changed by api:...`), and MikroTik Manager already reads that log. With
-**Settings → General → Configuration Snapshots → Only after a logged change** on (the
+**Settings → Change Control → Configuration Snapshots → Only after a logged change** on (the
 default, #461), each interval exports only when:
 
 - the device's log shows a change since the last export, or
@@ -260,8 +303,10 @@ since a backup can hold secrets.
 | `POST` | `/api/backups` | Create one for a device |
 | `GET` | `/api/backups/:id/content` | Read the text (capped at 2 MB) |
 | `GET` | `/api/backups/:from/diff/:to` | Both texts, for a client-side diff |
-| `GET` | `/api/backups/:id/download` | Download the `.rsc` |
-| `POST` | `/api/backups/:id/restore` | Apply it to the device |
+| `GET` | `/api/backups/:id/download` | Download the `.rsc`, or the `.backup` file for a binary backup |
+| `POST` | `/api/backups/:id/restore` | Apply it to the device (`.rsc` only) |
+| `GET` | `/api/backups/binary-password` | Whether binary backups get a password (admins only) |
+| `PUT` | `/api/backups/binary-password` | Set it with `{"password": "..."}`, or remove it with `null` (admins only) |
 | `DELETE` | `/api/backups/:id` | Delete one |
 | `GET` | `/api/backups/bulk-delete/preview` | What a bulk delete would remove |
 | `POST` | `/api/backups/bulk-delete` | Delete many |

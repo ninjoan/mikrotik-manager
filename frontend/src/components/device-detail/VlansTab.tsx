@@ -13,6 +13,7 @@ import SwitchVlanCard from './SwitchVlanCard';
 import { invalidateDevice } from '../../utils/invalidateDevice';
 import VlanInterfacesCard from './VlanInterfacesCard';
 import { bondMembers } from '../../utils/bondColors';
+import { dynamicVlanSource } from '../../utils/bridgeVlanSource';
 
 interface PortForm {
   tagged_ports: string;
@@ -255,6 +256,14 @@ export default function VlansTab({ deviceId, deviceName, deviceType, onGoToPorts
         </div>
       )}
 
+      {/* Bridge VLANs beside the switch chip's table (#593) */}
+      {chipVlans && canWrite && (
+        <p className="text-xs text-gray-500 dark:text-slate-400">
+          Bridge VLANs below are switched by the CPU on this device, not the switch chip, and only take effect with
+          VLAN filtering on the bridge. They suit low traffic; for VLANs at full speed use the switch chip&apos;s table above.
+        </p>
+      )}
+
       {/* Toolbar */}
       <div className="flex items-center justify-between">
         <div>
@@ -274,8 +283,8 @@ export default function VlansTab({ deviceId, deviceName, deviceType, onGoToPorts
             <RefreshCw className={clsx('w-3.5 h-3.5', (isFetching || refresh.isPending) && 'animate-spin')} />
             Refresh
           </button>
-          {/* Bridge VLANs aren't how this switch chip does VLANs (#278): no adding or copying them here. */}
-          {canWrite && deviceType === 'switch' && !chipVlans && (
+          {/* On a switch-chip device, bridge VLANs are still allowed: they're switched by the CPU (#593). */}
+          {canWrite && deviceType === 'switch' && (
             <button
               onClick={() => setShowCopyModal(true)}
               className="btn-secondary flex items-center gap-2 text-sm"
@@ -285,7 +294,7 @@ export default function VlansTab({ deviceId, deviceName, deviceType, onGoToPorts
               Copy from Switch
             </button>
           )}
-          {canWrite && !chipVlans && (
+          {canWrite && (
             <button
               onClick={() => {
                 setShowAdd(!showAdd);
@@ -502,7 +511,7 @@ export default function VlansTab({ deviceId, deviceName, deviceType, onGoToPorts
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100 dark:divide-slate-700 table-zebra">
-              {(vlans as Vlan[]).map((vlan) => (
+              {(vlans as Vlan[]).map((vlan) => { const dyn = dynamicVlanSource(vlan); return (
                 <tr
                   key={vlan.id}
                   className={clsx(
@@ -515,6 +524,16 @@ export default function VlansTab({ deviceId, deviceName, deviceType, onGoToPorts
                   </td>
                   <td className="px-4 py-2.5 font-medium text-gray-900 dark:text-white">
                     {vlan.name || `VLAN ${vlan.vlan_id}`}
+                    {dyn && (
+                      <span
+                        className="ml-2 px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-400 text-xs font-normal"
+                        title={dyn.only
+                          ? `RouterOS added this VLAN (${dyn.label}). It goes away when nothing needs it.`
+                          : `RouterOS also added ports to this VLAN dynamically (${dyn.label}).`}
+                      >
+                        {dyn.only ? 'Dynamic' : '+ dynamic'} · {dyn.label}
+                      </span>
+                    )}
                   </td>
                   <td className="px-4 py-2.5 font-mono text-gray-500 dark:text-slate-400">
                     {vlan.bridge || '—'}
@@ -582,7 +601,7 @@ export default function VlansTab({ deviceId, deviceName, deviceType, onGoToPorts
                     </td>
                   )}
                 </tr>
-              ))}
+              ); })}
             </tbody>
           </table>
         )}

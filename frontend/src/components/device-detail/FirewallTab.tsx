@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { tagOf, logsUntagged, ruleLinesUrl } from '../../utils/ruleTags';
 import QuickRulesModal from './QuickRulesModal';
 import ZonesCard from './ZonesCard';
 import ReviewChangesButton from '../common/ReviewChangesButton';
+import FirewallBulkBar, { type BulkBody } from './FirewallBulkBar';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Plus, Trash2, Pencil, Power, AlertCircle, RefreshCw, Check, X, ArrowRightLeft, Shield, Zap,
@@ -73,13 +74,15 @@ interface RuleForm {
   dst_kind: Endpoint; dst_value: string;
   protocol: string; src_port: string; dst_port: string;
   in_interface: string; out_interface: string;
+  /** An interface list instead of an interface (#600); only one of the pair is set. */
+  in_interface_list: string; out_interface_list: string;
   connection_state: string; jump_target: string;
   log: boolean; log_prefix: string;
   comment: string; disabled: boolean;
 }
 const EMPTY_FW: RuleForm = {
   chain: 'forward', action: 'accept', src_kind: 'any', src_value: '', dst_kind: 'any', dst_value: '',
-  protocol: '', src_port: '', dst_port: '', in_interface: '', out_interface: '',
+  protocol: '', src_port: '', dst_port: '', in_interface: '', out_interface: '', in_interface_list: '', out_interface_list: '',
   connection_state: '', jump_target: '', log: false, log_prefix: '', comment: '', disabled: false,
 };
 function ruleToForm(r: Row): RuleForm {
@@ -91,6 +94,7 @@ function ruleToForm(r: Row): RuleForm {
     dst_kind: dstKind, dst_value: r['dst-address-list'] || r['dst-address'] || '',
     protocol: r.protocol ?? '', src_port: r['src-port'] ?? '', dst_port: r['dst-port'] ?? '',
     in_interface: r['in-interface'] ?? '', out_interface: r['out-interface'] ?? '',
+    in_interface_list: r['in-interface-list'] ?? '', out_interface_list: r['out-interface-list'] ?? '',
     connection_state: r['connection-state'] ?? '', jump_target: r['jump-target'] ?? '',
     log: r.log === 'yes' || r.log === 'true', log_prefix: r['log-prefix'] ?? '',
     comment: r.comment ?? '', disabled: r.disabled === 'true',
@@ -117,6 +121,8 @@ function fwPayload(f: RuleForm, force = false, forEdit = false): Record<string, 
   put('dst_port', f.dst_port);
   put('in_interface', f.in_interface);
   put('out_interface', f.out_interface);
+  put('in_interface_list', f.in_interface_list);
+  put('out_interface_list', f.out_interface_list);
   put('connection_state', f.connection_state);
   if (f.action === 'jump' && f.jump_target) p.jump_target = f.jump_target;
   p.log = f.log ? 'yes' : 'no';
@@ -135,6 +141,7 @@ function formToRuleish(f: RuleForm): Record<string, string> {
     'dst-address-list': f.dst_kind === 'list' ? f.dst_value : '',
     'dst-port': f.dst_port, 'connection-state': f.connection_state,
     'in-interface': f.in_interface, 'out-interface': f.out_interface, 'jump-target': f.jump_target,
+    'in-interface-list': f.in_interface_list, 'out-interface-list': f.out_interface_list,
   };
 }
 
@@ -175,13 +182,68 @@ function EndpointPicker({
   );
 }
 
+// ─── Interface picker (Interface / Interface List, #600) ─────────────────────────
+type IfaceNames = { interfaces: string[]; interface_lists: string[] };
+/**
+ * An interface or an interface list, like the address pickers. "Not" is
+ * RouterOS's "!" prefix. Only one of the pair is ever set: switching clears
+ * the other, so an edit doesn't leave a stale one on the device.
+ */
+function InterfacePicker({ label, iface, list, onChange, names, placeholder = '(any)' }: {
+  label: string; iface: string; list: string; onChange: (iface: string, list: string) => void;
+  names?: IfaceNames; placeholder?: string;
+}) {
+  const id = useId();
+  const [mode, setMode] = useState<'interface' | 'list'>(list ? 'list' : 'interface');
+  const raw = mode === 'list' ? list : iface;
+  const not = raw.startsWith('!');
+  const bare = raw.replace(/^!/, '');
+  const put = (value: string, neg = not, m = mode) => {
+    const v = value ? `${neg ? '!' : ''}${value}` : '';
+    onChange(m === 'interface' ? v : '', m === 'list' ? v : '');
+  };
+  const lists = names?.interface_lists ?? [];
+  return (
+    <div>
+      <label className="label">{label}</label>
+      <div className="flex items-center gap-1 mb-1.5">
+        {(['interface', 'list'] as const).map(m => (
+          <button key={m} type="button" onClick={() => { setMode(m); put(bare, not, m); }}
+            className={clsx('px-2.5 py-1 text-xs font-medium rounded-md border transition-colors',
+              mode === m ? 'bg-blue-600 border-blue-600 text-white'
+                : 'bg-white dark:bg-slate-800 border-gray-300 dark:border-slate-600 text-gray-600 dark:text-slate-300')}>
+            {m === 'list' ? 'Interface List' : 'Interface'}
+          </button>
+        ))}
+        <label className="ml-auto flex items-center gap-1 text-xs text-gray-600 dark:text-slate-300" title="Match everything except this">
+          <input type="checkbox" checked={not} disabled={!bare} onChange={e => put(bare, e.target.checked)} /> Not
+        </label>
+      </div>
+      {mode === 'interface' ? (
+        <>
+          <input className="input font-mono" list={`${id}-ifaces`} value={bare} onChange={e => put(e.target.value.replace(/^!/, ''))} placeholder={placeholder} />
+          <datalist id={`${id}-ifaces`}>{(names?.interfaces ?? []).map(n => <option key={n} value={n} />)}</datalist>
+        </>
+      ) : lists.length > 0 ? (
+        <select className="input" value={bare} onChange={e => put(e.target.value)}>
+          <option value="">(any)</option>
+          {lists.map(l => <option key={l} value={l}>{l}</option>)}
+          {bare && !lists.includes(bare) && <option value={bare}>{bare}</option>}
+        </select>
+      ) : (
+        <input className="input font-mono" value={bare} onChange={e => put(e.target.value.replace(/^!/, ''))} placeholder="WAN" />
+      )}
+    </div>
+  );
+}
+
 // ─── Firewall Rule Modal ──────────────────────────────────────────────────────
 function RuleModal({
-  title, form, setForm, onSave, onReview, onClose, isPending, error, lists, family = 'ipv4',
+  title, form, setForm, onSave, onReview, onClose, isPending, error, lists, family = 'ipv4', ifaces,
 }: {
   title: string; form: RuleForm; setForm: React.Dispatch<React.SetStateAction<RuleForm>>;
   onSave: () => void; onReview?: () => Promise<unknown>; onClose: () => void; isPending: boolean; error: string; lists: string[];
-  family?: FirewallFamily;
+  family?: FirewallFamily; ifaces?: IfaceNames;
 }) {
   const v6 = family === 'ipv6';
   const protocols = v6 ? PROTOCOLS_V6 : PROTOCOLS;
@@ -266,10 +328,10 @@ function RuleModal({
           )}
 
           <div className="grid grid-cols-2 gap-3">
-            <div><label className="label">In Interface</label>
-              <input className="input font-mono" value={form.in_interface} onChange={e => set('in_interface', e.target.value)} placeholder="(any)" /></div>
-            <div><label className="label">Out Interface</label>
-              <input className="input font-mono" value={form.out_interface} onChange={e => set('out_interface', e.target.value)} placeholder="(any)" /></div>
+            <InterfacePicker label="In Interface" iface={form.in_interface} list={form.in_interface_list} names={ifaces}
+              onChange={(i, l) => setForm(f => ({ ...f, in_interface: i, in_interface_list: l }))} />
+            <InterfacePicker label="Out Interface" iface={form.out_interface} list={form.out_interface_list} names={ifaces}
+              onChange={(i, l) => setForm(f => ({ ...f, out_interface: i, out_interface_list: l }))} />
           </div>
 
           <div>
@@ -518,8 +580,17 @@ function Counters({ r }: { r: Row }) {
 }
 
 // ─── Reusable rule table with reorder ────────────────────────────────────────────
+/** Ticking rules to change several at once (#591). */
+interface RuleSelection {
+  ticked: Set<string>;
+  onTick: (id: string) => void;
+  /** Tick or untick these rules all together. */
+  onTickAll: (ids: string[], on: boolean) => void;
+}
+const isDynamic = (r: Row) => r.dynamic === 'true';
+
 function RuleTable({
-  rows, fullOrder, canWrite, canReorder, summaryFn, onEdit, onToggle, onDelete, onMove, deviceId, highlight,
+  rows, fullOrder, canWrite, canReorder, summaryFn, onEdit, onToggle, onDelete, onMove, deviceId, highlight, selection,
 }: {
   rows: Row[]; fullOrder: Row[]; canWrite: boolean; canReorder: boolean;
   /** For links to a rule's log lines (#369). */
@@ -529,14 +600,25 @@ function RuleTable({
   summaryFn: (r: Row) => string;
   onEdit: (r: Row) => void; onToggle: (r: Row) => void; onDelete: (r: Row) => void;
   onMove: (r: Row, dir: 'up' | 'down') => void;
+  selection?: RuleSelection;
 }) {
   const picked = useRef<HTMLTableRowElement | null>(null);
+  const tickable = selection ? rows.filter((r) => !isDynamic(r)).map((r) => r['.id']) : [];
+  const tickedHere = selection ? tickable.filter((id) => selection.ticked.has(id)).length : 0;
   useEffect(() => { picked.current?.scrollIntoView({ block: 'center', behavior: 'smooth' }); }, [highlight, rows.length]);
   return (
     <div className="card overflow-hidden overflow-x-auto">
       <table className="w-full text-sm">
         <thead>
           <tr className="border-b border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-700/50">
+            {selection && (
+              <th className="table-header pl-3 pr-0 py-2.5 w-6">
+                <input type="checkbox" aria-label="Tick every rule shown" disabled={tickable.length === 0}
+                  checked={tickable.length > 0 && tickedHere === tickable.length}
+                  ref={(el) => { if (el) el.indeterminate = tickedHere > 0 && tickedHere < tickable.length; }}
+                  onChange={() => selection.onTickAll(tickable, tickedHere < tickable.length)} />
+              </th>
+            )}
             <th className="table-header px-3 py-2.5 text-left w-8">#</th>
             <th className="table-header px-3 py-2.5 text-left">Action</th>
             <th className="table-header px-3 py-2.5 text-left">Rule</th>
@@ -553,7 +635,16 @@ function RuleTable({
             const isPicked = !!tag && tag === highlight;
             return (
               <tr key={r['.id'] ?? i} ref={isPicked ? picked : undefined}
-                className={clsx('hover:bg-gray-50 dark:hover:bg-slate-700/30', disabled && 'opacity-40', isPicked && 'ring-2 ring-inset ring-blue-500 bg-blue-50/60 dark:bg-blue-900/20')}>
+                className={clsx('hover:bg-gray-50 dark:hover:bg-slate-700/30', disabled && 'opacity-40', isPicked && 'ring-2 ring-inset ring-blue-500 bg-blue-50/60 dark:bg-blue-900/20',
+                  selection?.ticked.has(r['.id']) && 'bg-blue-50 dark:bg-blue-900/20')}>
+                {selection && (
+                  <td className="pl-3 pr-0 py-2">
+                    <input type="checkbox" checked={selection.ticked.has(r['.id'])} disabled={isDynamic(r)}
+                      aria-label={`Tick rule ${fullIdx >= 0 ? fullIdx + 1 : i + 1}`}
+                      title={isDynamic(r) ? "A dynamic rule, made by RouterOS: it can't be changed" : undefined}
+                      onChange={() => selection.onTick(r['.id'])} />
+                  </td>
+                )}
                 <td className="px-3 py-2 text-gray-400 text-xs">{fullIdx >= 0 ? fullIdx + 1 : i + 1}</td>
                 <td className={clsx('px-3 py-2 text-xs font-bold uppercase', ACTION_COLOR[r.action] ?? 'text-gray-500')}>
                   {r.action}{r['jump-target'] ? ` → ${r['jump-target']}` : ''}
@@ -616,13 +707,14 @@ type NatPattern = 'port-forward' | 'masquerade' | 'one-to-one' | 'custom';
 interface NatForm {
   pattern: NatPattern; chain: string; action: string;
   src_address: string; dst_address: string; protocol: string; src_port: string; dst_port: string;
-  in_interface: string; out_interface: string; to_addresses: string; to_ports: string;
+  in_interface: string; out_interface: string; in_interface_list: string; out_interface_list: string;
+  to_addresses: string; to_ports: string;
   comment: string; disabled: boolean;
 }
 const EMPTY_NAT: NatForm = {
   pattern: 'port-forward', chain: 'dstnat', action: 'dst-nat',
   src_address: '', dst_address: '', protocol: 'tcp', src_port: '', dst_port: '',
-  in_interface: '', out_interface: '', to_addresses: '', to_ports: '', comment: '', disabled: false,
+  in_interface: '', out_interface: '', in_interface_list: '', out_interface_list: '', to_addresses: '', to_ports: '', comment: '', disabled: false,
 };
 function natRuleToForm(r: Row): NatForm {
   const action = r.action ?? 'masquerade';
@@ -632,6 +724,7 @@ function natRuleToForm(r: Row): NatForm {
     src_address: r['src-address'] ?? '', dst_address: r['dst-address'] ?? '', protocol: r.protocol ?? '',
     src_port: r['src-port'] ?? '', dst_port: r['dst-port'] ?? '', in_interface: r['in-interface'] ?? '',
     out_interface: r['out-interface'] ?? '', to_addresses: r['to-addresses'] ?? '', to_ports: r['to-ports'] ?? '',
+    in_interface_list: r['in-interface-list'] ?? '', out_interface_list: r['out-interface-list'] ?? '',
     comment: r.comment ?? '', disabled: r.disabled === 'true',
   };
 }
@@ -640,6 +733,7 @@ function natPayload(f: NatForm, forEdit = false): Record<string, unknown> {
   const p: Record<string, unknown> = { chain: f.chain, action: f.action, disabled: f.disabled ? 'yes' : 'no' };
   for (const [k, ros] of [['src_address', 'src_address'], ['dst_address', 'dst_address'], ['protocol', 'protocol'],
     ['src_port', 'src_port'], ['dst_port', 'dst_port'], ['in_interface', 'in_interface'], ['out_interface', 'out_interface'],
+    ['in_interface_list', 'in_interface_list'], ['out_interface_list', 'out_interface_list'],
     ['to_addresses', 'to_addresses'], ['to_ports', 'to_ports'], ['comment', 'comment']] as const) {
     const v = new Map(Object.entries(f)).get(k) as string | undefined;
     if (v) Object.assign(p, { [ros]: v });
@@ -648,11 +742,20 @@ function natPayload(f: NatForm, forEdit = false): Record<string, unknown> {
   return p;
 }
 
-function NatModal({ title, form, setForm, onSave, onReview, onClose, isPending, error, v6 = false }: {
+function NatModal({ title, form, setForm, onSave, onReview, onClose, isPending, error, v6 = false, ifaces }: {
   title: string; form: NatForm; setForm: React.Dispatch<React.SetStateAction<NatForm>>;
   onSave: () => void; onReview?: () => Promise<unknown>; onClose: () => void; isPending: boolean; error: string; v6?: boolean;
+  ifaces?: IfaceNames;
 }) {
   const set = (k: keyof NatForm, v: string | boolean) => setForm(f => ({ ...f, [k]: v }));
+  const inPicker = (label: string, placeholder?: string) => (
+    <InterfacePicker label={label} iface={form.in_interface} list={form.in_interface_list} names={ifaces} placeholder={placeholder}
+      onChange={(i, l) => setForm(f => ({ ...f, in_interface: i, in_interface_list: l }))} />
+  );
+  const outPicker = (label: string, placeholder?: string) => (
+    <InterfacePicker label={label} iface={form.out_interface} list={form.out_interface_list} names={ifaces} placeholder={placeholder}
+      onChange={(i, l) => setForm(f => ({ ...f, out_interface: i, out_interface_list: l }))} />
+  );
   const setPattern = (pattern: NatPattern) => setForm(f => {
     if (pattern === 'port-forward') return { ...f, pattern, chain: 'dstnat', action: 'dst-nat', protocol: f.protocol || 'tcp' };
     if (pattern === 'masquerade')  return { ...f, pattern, chain: 'srcnat', action: 'masquerade' };
@@ -697,14 +800,12 @@ function NatModal({ title, form, setForm, onSave, onReview, onClose, isPending, 
                 <div><label className="label">Internal Port</label>
                   <input className="input font-mono" value={form.to_ports} onChange={e => set('to_ports', e.target.value)} placeholder="443" /></div>
               </div>
-              <div><label className="label">WAN In-Interface (optional)</label>
-                <input className="input font-mono" value={form.in_interface} onChange={e => set('in_interface', e.target.value)} placeholder="ether1" /></div>
+              {inPicker('WAN In-Interface (optional)', 'ether1')}
             </div>
           )}
           {form.pattern === 'masquerade' && (
             <div className="space-y-3">
-              <div><label className="label">WAN Out-Interface</label>
-                <input className="input font-mono" value={form.out_interface} onChange={e => set('out_interface', e.target.value)} placeholder="ether1" /></div>
+              {outPicker('WAN Out-Interface', 'ether1')}
               <div><label className="label">Source (optional, limits which LAN is shared)</label>
                 <input className="input font-mono" value={form.src_address} onChange={e => set('src_address', e.target.value)} placeholder={v6 ? 'fd00::/64' : '192.168.1.0/24'} /></div>
             </div>
@@ -715,8 +816,7 @@ function NatModal({ title, form, setForm, onSave, onReview, onClose, isPending, 
                 <input className="input font-mono" value={form.dst_address} onChange={e => set('dst_address', e.target.value)} placeholder={v6 ? '2001:db8::10' : '203.0.113.10'} /></div>
               <div><label className="label">Internal Address</label>
                 <input className="input font-mono" value={form.to_addresses} onChange={e => set('to_addresses', e.target.value)} placeholder={v6 ? 'fd00::10' : '192.168.1.10'} /></div>
-              <div><label className="label">WAN In-Interface (optional)</label>
-                <input className="input font-mono" value={form.in_interface} onChange={e => set('in_interface', e.target.value)} placeholder="ether1" /></div>
+              {inPicker('WAN In-Interface (optional)', 'ether1')}
             </div>
           )}
           {form.pattern === 'custom' && (
@@ -737,10 +837,8 @@ function NatModal({ title, form, setForm, onSave, onReview, onClose, isPending, 
               </div>
               {/* With several uplinks, a netmap or src-nat must name its WAN, as masquerade does (#440). */}
               <div className="grid grid-cols-2 gap-3">
-                <div><label className="label">In. Interface</label>
-                  <input className="input font-mono" value={form.in_interface} onChange={e => set('in_interface', e.target.value)} placeholder={form.chain === 'dstnat' ? 'ether1' : ''} /></div>
-                <div><label className="label">Out. Interface</label>
-                  <input className="input font-mono" value={form.out_interface} onChange={e => set('out_interface', e.target.value)} placeholder={form.chain === 'srcnat' ? 'ether1' : ''} /></div>
+                {inPicker('In. Interface', form.chain === 'dstnat' ? 'ether1' : '(any)')}
+                {outPicker('Out. Interface', form.chain === 'srcnat' ? 'ether1' : '(any)')}
               </div>
             </div>
           )}
@@ -755,6 +853,7 @@ function NatModal({ title, form, setForm, onSave, onReview, onClose, isPending, 
               action: form.action, chain: form.chain, protocol: form.protocol, 'dst-port': form.dst_port,
               'dst-address': form.dst_address, 'src-address': form.src_address, 'in-interface': form.in_interface,
               'out-interface': form.out_interface, 'to-addresses': form.to_addresses, 'to-ports': form.to_ports,
+              'in-interface-list': form.in_interface_list, 'out-interface-list': form.out_interface_list,
             })}</div>
           </div>
 
@@ -792,6 +891,11 @@ function NatCard({ deviceId, family, highlight }: { deviceId: number; family: Fi
     retry: false,
   });
   const invalidate = () => qc.invalidateQueries({ queryKey: fwKey('nat', deviceId, family) });
+  // Names for the interface pickers, read when a rule editor opens (#600).
+  const { data: ifaces } = useQuery({
+    queryKey: ['firewall-interfaces', deviceId], queryFn: () => devicesApi.getFirewallInterfaces(deviceId).then(r => r.data),
+    enabled: showAdd || !!editing, staleTime: 300_000, retry: false,
+  });
 
   const addMut = useMutation({ mutationFn: (d: Record<string, unknown>) => devicesApi.addNatRule(deviceId, d, family),
     onSuccess: () => { invalidate(); setShowAdd(false); setErr(''); }, onError: e => setErr(errMsg(e)) });
@@ -824,9 +928,9 @@ function NatCard({ deviceId, family, highlight }: { deviceId: number; family: Fi
             onEdit={r => { setForm(natRuleToForm(r)); setErr(''); setEditing(r); }}
             onToggle={r => toggleMut.mutate({ id: r['.id'], disabled: !(r.disabled === 'true') })}
             onDelete={r => { if (confirm('Delete this NAT rule?')) delMut.mutate(r['.id']); }} onMove={onMove} />}
-      {showAdd && <NatModal title={v6 ? 'Add IPv6 NAT Rule' : 'Add NAT Rule'} form={form} setForm={setForm} isPending={addMut.isPending} error={err} v6={v6}
+      {showAdd && <NatModal title={v6 ? 'Add IPv6 NAT Rule' : 'Add NAT Rule'} form={form} setForm={setForm} isPending={addMut.isPending} error={err} v6={v6} ifaces={ifaces}
         onClose={() => setShowAdd(false)} onSave={() => addMut.mutate(natPayload(form))} onReview={() => devicesApi.addNatRule(deviceId, natPayload(form), family)} />}
-      {editing && <NatModal title={v6 ? 'Edit IPv6 NAT Rule' : 'Edit NAT Rule'} form={form} setForm={setForm} isPending={updMut.isPending} error={err} v6={v6}
+      {editing && <NatModal title={v6 ? 'Edit IPv6 NAT Rule' : 'Edit NAT Rule'} form={form} setForm={setForm} isPending={updMut.isPending} error={err} v6={v6} ifaces={ifaces}
         onClose={() => setEditing(null)} onSave={() => updMut.mutate({ id: editing['.id'], d: natPayload(form, true) })} onReview={() => devicesApi.updateNatRule(deviceId, editing['.id'], natPayload(form, true), family)} />}
     </div>
   );
@@ -909,6 +1013,11 @@ function FirewallBody({ deviceId, deviceName, family, onQuick, highlight }: { de
     retry: false,
   });
   const listNames = Array.from(new Set(addrLists.map(e => e.list).filter(Boolean))).sort();
+  // Names for the interface pickers, read when a rule editor opens (#600).
+  const { data: ifaces } = useQuery({
+    queryKey: ['firewall-interfaces', deviceId], queryFn: () => devicesApi.getFirewallInterfaces(deviceId).then(r => r.data),
+    enabled: showAdd || !!editing, staleTime: 300_000, retry: false,
+  });
   // NAT rules too, from NatCard's query, to count the logging rules without a tag (#369).
   const { data: natRules = [] } = useQuery({
     queryKey: fwKey('nat', deviceId, family), queryFn: () => devicesApi.getNat(deviceId, family).then(r => r.data as Row[]),
@@ -957,6 +1066,13 @@ function FirewallBody({ deviceId, deviceName, family, onQuick, highlight }: { de
     onSuccess: done,
   });
   const resetMut = useMutation({ mutationFn: () => devicesApi.resetFirewallCounters(deviceId, family), onSuccess: invalidate });
+  // Ticked rules (#591), kept to the ones still on the device.
+  const [tickedIds, setTicked] = useState<Set<string>>(() => new Set());
+  const [bulkNote, setBulkNote] = useState('');
+  const bulkMut = useMutation({
+    mutationFn: (b: BulkBody & { confirm_lockout?: boolean }) => devicesApi.bulkFirewallRules(deviceId, b, family),
+    onSuccess: (res) => { done(res); setTicked(new Set()); setBulkNote(res.data?.message ?? ''); },
+  });
   const tagMut = useMutation({
     mutationFn: (confirm?: boolean) => devicesApi.tagLoggingRules(deviceId, family, confirm),
     onSuccess: (res) => { done(res); qc.invalidateQueries({ queryKey: fwKey('nat', deviceId, family) }); },
@@ -980,7 +1096,11 @@ function FirewallBody({ deviceId, deviceName, family, onQuick, highlight }: { de
     delMut.mutate({ id }, { onError: guard.onError(() => delMut.mutate({ id, confirm: true }, { onError: fail }), fail) });
   const move = (id: string, destination?: string) =>
     moveMut.mutate({ id, destination }, { onError: guard.onError(() => moveMut.mutate({ id, destination, confirm: true }, { onError: fail }), fail) });
-  const anyPending = addMut.isPending || updMut.isPending || delMut.isPending || toggleMut.isPending || moveMut.isPending || tagMut.isPending;
+  const runBulk = (b: BulkBody) => {
+    setBulkNote('');
+    bulkMut.mutate(b, { onError: guard.onError(() => bulkMut.mutate({ ...b, confirm_lockout: true }, { onError: fail }), fail) });
+  };
+  const anyPending = addMut.isPending || updMut.isPending || delMut.isPending || toggleMut.isPending || moveMut.isPending || tagMut.isPending || bulkMut.isPending;
 
   const onMove = (r: Row, dir: 'up' | 'down') => { const d = moveDestination(rules, r, dir); if (d.ok) move(r['.id'], d.destination); };
 
@@ -989,6 +1109,13 @@ function FirewallBody({ deviceId, deviceName, family, onQuick, highlight }: { de
   const byChain = chainFilter === 'all' ? rules : rules.filter(r => r.chain === chainFilter);
   const filtered = loggedOnly ? byChain.filter(logs) : byChain;
   const loggedCount = rules.filter(logs).length;
+  // Only the rules on screen: a chain or Logged filter never hides one that would change.
+  const ticked = filtered.filter((r) => tickedIds.has(r['.id'])).map((r) => r['.id']);
+  const selection: RuleSelection | undefined = canEdit ? {
+    ticked: new Set(ticked),
+    onTick: (id) => setTicked((t) => { const n = new Set(t); if (n.has(id)) n.delete(id); else n.add(id); return n; }),
+    onTickAll: (ids, on) => setTicked((t) => { const n = new Set(t); for (const id of ids) { if (on) n.add(id); else n.delete(id); } return n; }),
+  } : undefined;
 
   if (isLoading) return <div className="text-center py-8 text-gray-400">Loading…</div>;
   if (unavailable) return <div className="card p-8 text-center text-sm text-gray-500 dark:text-slate-400">{unavailable}</div>;
@@ -1056,6 +1183,13 @@ function FirewallBody({ deviceId, deviceName, family, onQuick, highlight }: { de
       )}
       {err && <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg text-sm text-red-600 dark:text-red-400">{err}</div>}
       <GuardedWriteUi state={guard} deviceId={deviceId} deviceName={deviceName} pending={anyPending} />
+      {bulkNote && ticked.length === 0 && (
+        <p className="text-xs text-green-700 dark:text-green-400 flex items-center gap-1.5"><Check className="w-3.5 h-3.5" /> {bulkNote}</p>
+      )}
+      {selection && ticked.length > 0 && (
+        <FirewallBulkBar ids={ticked} rules={rules} busy={anyPending} deviceName={deviceName} onRun={runBulk}
+          onReview={(b) => devicesApi.bulkFirewallRules(deviceId, b, family)} onClear={() => setTicked(new Set())} />
+      )}
       {zoned && (
         <p className="text-xs text-gray-500 dark:text-slate-400 flex items-center gap-1.5">
           <AlertCircle className="w-3.5 h-3.5" /> {v6
@@ -1079,14 +1213,15 @@ function FirewallBody({ deviceId, deviceName, family, onQuick, highlight }: { de
 
       {filtered.length === 0 ? <div className="card p-8 text-center text-gray-400">No {loggedOnly ? 'logging ' : ''}{v6 ? 'IPv6 ' : ''}firewall rules{chainFilter !== 'all' ? ` in "${chainFilter}"` : ''}.</div>
         : <RuleTable rows={filtered} fullOrder={rules} canWrite={canEdit} canReorder={chainFilter === 'all' && !loggedOnly} summaryFn={ruleSummary} deviceId={deviceId} highlight={highlight}
+            selection={selection}
             onEdit={r => { setForm(ruleToForm(r)); setErr(''); setEditing(r); }}
             onToggle={r => toggle(r['.id'], !(r.disabled === 'true'))}
             onDelete={r => { if (confirm('Delete this firewall rule?')) remove(r['.id']); }} onMove={onMove} />}
       </>}
 
-      {showAdd && <RuleModal title={v6 ? 'Add IPv6 Firewall Rule' : 'Add Firewall Rule'} form={form} setForm={setForm} isPending={addMut.isPending} error={err} lists={listNames} family={family}
+      {showAdd && <RuleModal title={v6 ? 'Add IPv6 Firewall Rule' : 'Add Firewall Rule'} form={form} setForm={setForm} isPending={addMut.isPending} error={err} lists={listNames} family={family} ifaces={ifaces}
         onClose={() => setShowAdd(false)} onSave={submitAdd} onReview={() => devicesApi.addFirewallRule(deviceId, fwPayload(form), family)} />}
-      {editing && <RuleModal title={v6 ? 'Edit IPv6 Firewall Rule' : 'Edit Firewall Rule'} form={form} setForm={setForm} isPending={updMut.isPending} error={err} lists={listNames} family={family}
+      {editing && <RuleModal title={v6 ? 'Edit IPv6 Firewall Rule' : 'Edit Firewall Rule'} form={form} setForm={setForm} isPending={updMut.isPending} error={err} lists={listNames} family={family} ifaces={ifaces}
         onClose={() => setEditing(null)} onSave={submitEdit} onReview={() => devicesApi.updateFirewallRule(deviceId, editing['.id'], fwPayload(form, false, true), family)} />}
 
       {/* NAT is available on all RouterOS devices */}

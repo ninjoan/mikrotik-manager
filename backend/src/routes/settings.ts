@@ -13,6 +13,8 @@ import { AI_SETTINGS_KEY } from '../services/mcp/settings';
 import { isTimeFormat } from '../utils/timeFormat';
 import { LOGIN_BAN_KEY, loginBanProblem, loginBanSettings } from '../utils/loginBans';
 import { FIREWALL_LOG_COLORS_KEY, FIREWALL_LOG_SERVICES_KEY, colorsError, servicesError } from '../utils/firewallLogSettings';
+import { BACKUP_FORMATS } from '../utils/pollOverrides';
+import { SATELLITE_SETTING_KEY, satelliteProblem, normalizeSatellite } from '../utils/satelliteImagery';
 
 const router = Router();
 router.use(requireAuth);
@@ -81,10 +83,14 @@ router.put('/', requireAdmin, async (req, res) => {
     if (err) return res.status(400).json({ error: err });
     updates[LOGIN_BAN_KEY] = loginBanSettings(updates[LOGIN_BAN_KEY]);
   }
+  // The backup format (#641): every backup reads it.
+  if ('backup_format' in updates && !(BACKUP_FORMATS as readonly unknown[]).includes(updates['backup_format'])) {
+    return res.status(400).json({ error: `backup_format must be one of ${BACKUP_FORMATS.join(', ')}.` });
+  }
   if ('change_guard_enabled' in updates && typeof updates['change_guard_enabled'] !== 'boolean') {
     return res.status(400).json({ error: 'change_guard_enabled must be true or false.' });
   }
-  // Firewall Logs names and colours (#415): every viewer's page reads them.
+  // Firewall Logs names and colors (#415): every viewer's page reads them.
   if (FIREWALL_LOG_SERVICES_KEY in updates) {
     const err = servicesError(updates[FIREWALL_LOG_SERVICES_KEY]);
     if (err) return res.status(400).json({ error: err });
@@ -92,6 +98,12 @@ router.put('/', requireAdmin, async (req, res) => {
   if (FIREWALL_LOG_COLORS_KEY in updates) {
     const err = colorsError(updates[FIREWALL_LOG_COLORS_KEY]);
     if (err) return res.status(400).json({ error: err });
+  }
+  // Satellite imagery for floor plans: the provider and its key.
+  if (SATELLITE_SETTING_KEY in updates) {
+    const err = satelliteProblem(updates[SATELLITE_SETTING_KEY]);
+    if (err) return res.status(400).json({ error: err });
+    updates[SATELLITE_SETTING_KEY] = normalizeSatellite(updates[SATELLITE_SETTING_KEY]);
   }
   for (const [key, value] of Object.entries(updates)) {
     if (PROTECTED_SETTING_KEYS.has(key)) continue;
@@ -362,6 +374,17 @@ router.post('/encryption/retire', requireAdmin, async (_req, res) => {
   }
   const dropped = retireOldEncryptionKeys();
   return res.json({ message: `Retired ${dropped} older key(s).`, ...(await encryptionOverview()) });
+});
+
+// POST /api/settings/users/:id/sign-out — end every session the account has,
+// including displays signed in as it (#581).
+router.post('/users/:id/sign-out', requireAdmin, async (req, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId) || userId < 1) return res.status(400).json({ error: 'Invalid user id' });
+  const user = await queryOne<{ username: string }>(`SELECT username FROM users WHERE id = $1`, [userId]);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  await endAllSessions(userId);
+  return res.json({ message: `Signed ${user.username} out everywhere, displays included.` });
 });
 
 // DELETE /api/settings/users/:id

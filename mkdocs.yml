@@ -58,10 +58,15 @@ nav:
   - Home: README.md
   - Release notes: release-notes.md
   - Getting started:
+      - Finding pages: navigation.md
       - Configuration: configuration.md
+      - Kubernetes: kubernetes.md
   - Operating:
       - Devices: devices.md
       - Clients: clients.md
+      - IPAM: ipam.md
+      - SNMP devices: gateways.md
+      - UniFi consoles: unifi.md
       - Adopting devices: adoption.md
       - Sites: sites.md
       - Topology: topology.md
@@ -70,10 +75,13 @@ nav:
       - Security page: security.md
       - Firewall logs: firewall-events.md
       - Sessions: sessions.md
+      - Client isolation: client-isolation.md
+      - Country and AS lists: geo-lists.md
       - Polling and scaling: scaling.md
       - Alerting: alerting.md
       - SSH keys: ssh-keys.md
       - Jump hosts: jump-hosts.md
+      - Remote sites: remote-sites.md
       - Bulk commands: commands.md
       - Firmware rollouts: firmware.md
       - Backups: backups.md

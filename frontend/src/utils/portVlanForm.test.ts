@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { inheritedVlanRole, vlanRoleChanged, vlanRoleData, vlanRoleFormFrom } from './portVlanForm';
+import { inheritedVlanRole, vlanRoleChanged, vlanRoleData, vlanRoleError, vlanRoleFormFrom } from './portVlanForm';
 import { bondColors, bondMembers, BOND_COLORS } from './bondColors';
 import type { BridgeVlanEntry } from '../types';
 
@@ -57,7 +57,7 @@ describe('inheritedVlanRole', () => {
   });
 });
 
-describe('bond colours', () => {
+describe('bond colors', () => {
   const ports = [
     { name: 'sfp28-11', type: 'ether' },
     { name: 'Core-to-ToR', type: 'bond', config_json: { slaves: 'sfp28-11,sfp28-12' } },
@@ -66,9 +66,26 @@ describe('bond colours', () => {
   it('maps each member to its bond', () => {
     expect([...bondMembers(ports)]).toEqual([['sfp28-11', 'Core-to-ToR'], ['sfp28-12', 'Core-to-ToR'], ['ether1', 'bond-a'], ['ether2', 'bond-a']]);
   });
-  it('gives each bond its own colour, in name order', () => {
+  it('gives each bond its own color, in name order', () => {
     const c = bondColors(ports);
     expect(c.get('bond-a')).toBe(BOND_COLORS[0]);
     expect(c.get('Core-to-ToR')).toBe(BOND_COLORS[1]);
+  });
+});
+
+describe('vlanRoleError (#579)', () => {
+  const form = { vlan_mode: 'access' as const, pvid: 30, tagged_vlans: '', tagged_only: false };
+
+  it('takes any VLAN ID from 1 to 4094, known to the switch or not', () => {
+    expect(vlanRoleError(form)).toBeNull();
+    expect(vlanRoleError({ ...form, pvid: 4094 })).toBeNull();
+    expect(vlanRoleData({ ...form, pvid: 3001 })).toEqual({ pvid: 3001, untagged_vlans: [3001], tagged_vlans: [], mode: 'access' });
+  });
+
+  it('refuses an empty or out-of-range ID, and ignores the form when the role is left alone', () => {
+    expect(vlanRoleError({ ...form, pvid: NaN })).toMatch(/1 to 4094/);
+    expect(vlanRoleError({ ...form, pvid: 0 })).toMatch(/1 to 4094/);
+    expect(vlanRoleError({ ...form, vlan_mode: 'trunk', pvid: 4095 })).toMatch(/1 to 4094/);
+    expect(vlanRoleError({ ...form, vlan_mode: 'none', pvid: NaN })).toBeNull();
   });
 });

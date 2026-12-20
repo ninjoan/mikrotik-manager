@@ -1,6 +1,7 @@
+import { neighbourProtocol } from '../../utils/neighbourProtocol';
 import { ZONE_HOST_COMMENT } from '../../utils/zoneFirewall';
 import { compareRosVersions } from '../../utils/rosVersion';
-import type { BgpConnectionInput } from '../../utils/bgpConnection';
+import { bgpOptionParams, type BgpConnectionInput, type BgpInstanceInput } from '../../utils/bgpConnection';
 import { routingPeersFrom } from '../../utils/routingPeers';
 import { isisLspsFrom, type IsisLsp } from '../../utils/isisLsp';
 import { tunnelsFrom } from '../../utils/tunnels';
@@ -78,6 +79,12 @@ const WIFI_ROLE_RECHECK_MS = 24 * 60 * 60 * 1000;
 const pendingWifiRole = new Map<number, WifiRole>();
 
 /**
+ * Each device's host table entries at its previous client poll, per MAC, so a
+ * MAC listed in two VLANs goes with the entry that has just appeared (#646).
+ */
+const lastHostEntries = new Map<number, Map<string, Set<string>>>();
+
+/**
  * What one CAPsMAN reported, by key, for removing what's gone afterwards; null
  * where the read failed.
  */
@@ -98,6 +105,8 @@ import { writeClientCounts } from '../clientCounts';
 
 /** RouterOS update commands reach out to MikroTik's servers and are slow by nature. */
 const UPDATE_CHECK_TIMEOUT_MS = 90_000;
+/** How long to keep reading the result of an update check before taking what's there (#586). */
+const UPDATE_SETTLE_MS = 20_000;
 const UPDATE_DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
 /**
  * `/log/print` returns the device's entire ring buffer -- a thousand sentences
@@ -109,7 +118,7 @@ const LOG_READ_TIMEOUT_MS = 120_000;
 import { rememberManagerAddress } from '../../utils/managerAddresses';
 import { selectNewLogLines, highestStoredId, surrogateLogId, storedLogId, resumePoint, bufferMark, type RawLogLine } from '../../utils/logDedup';
 import {
-  parseUpdateStatus, latestFromStream, peakPercent, type UpdateStatus,
+  parseUpdateStatus, latestFromStream, peakPercent, updateCheckSettled, type UpdateStatus,
 } from '../../utils/updateStatus';
 
 /** What `/system/package/update/download` reported while it ran. */
@@ -126,11 +135,12 @@ import { managerAddressFromActive, stripOwnSessionNoise } from '../../utils/logN
 import { ALL_MODULES, type PollModules } from '../../utils/pollModules';
 import { planVlanWrite, frameTypesFor, planTaggedRemovals, planAccessRemovals } from '../../utils/bridgeVlanPlan';
 import { arpSighting, ARP_STALE_GRACE_MINUTES } from '../../utils/arpPresence';
+import { pickLeases, pickHostEntry, hostEntryKey, type HostEntry } from '../../utils/clientEntryPick';
 import { planBridgePortMove, bridgeDeleteRefusal } from '../../utils/bridgePortMove';
 import { normalizeHealth, evaluateHealth, type HealthVerdict, type HealthIssue } from '../../utils/deviceHealth';
 import { resolveChannel } from '../../utils/updateChannel';
 import { registerPollSession } from '../../utils/pollJobContext';
-import { translateToWifiParams } from './wifiParams';
+import { translateToWifiParams, wifiInterfaceChange, legacyInterfaceChange, radioRefuses } from './wifiParams';
 import { toV7FilterRule } from './routeFilter';
 import { usesRemoteLogFormat, toSyslogActionParams } from './syslogAction';
 import { configuredServices } from '../../utils/ipServices';
@@ -149,8 +159,10 @@ import { smsMessages, messagesFrom, SMS_ID, type SmsMessage } from '../../utils/
 import { portMonitorDesignated, bridgeIdOf } from '../../utils/stpUpstream';
 import { inheritClientOverrides } from '../../utils/clientOverrides';
 import { vpnClientsFrom, type WireguardPeerRow } from '../../utils/vpnClients';
+import { syncDhcpReservations, storeNeighbors6 } from '../ipam';
 import { alertNewClients } from '../newClientAlerts';
 import { IPSEC_WRITE_PATHS, tunnelBase, tunnelComment, type IpsecLive } from '../../utils/ipsecSetup';
+import { WG_WRITE_PATHS, wgComment, type WgLive } from '../../utils/wireguardSetup';
 import { ZT_WRITE_COMMANDS, type ZtLive } from '../../utils/zerotierSetup';
 import { SITE_WIFI_WRITE_COMMANDS, type SiteWifiLive } from '../../utils/siteWifi';
 import { PORTAL_WRITE_COMMANDS } from '../../utils/hotspotPortal';
@@ -270,6 +282,8 @@ export interface NewLogEvent { id: number; event_time: Date; severity: string; m
 
 /** The IPsec setup's read: long address lists and routing tables take a while to walk. */
 const IPSEC_READ_TIMEOUT_MS = 120_000;
+/** What the IPsec plan needs of a route that isn't its own (#605). */
+const ROUTE_PROPS = '.id,dst-address,gateway,immediate-gw,routing-table,distance,active,dynamic,static,connect,disabled,comment';
 
 /** Longest log message kept; RouterOS's own are a few hundred characters at most. */
 const MAX_LOG_MESSAGE = 4096;
@@ -287,6 +301,7 @@ const CLIENT_UPSERT_SET = `
     hostname=COALESCE(EXCLUDED.hostname, clients.hostname),
     ip_address=COALESCE(NULLIF(EXCLUDED.ip_address,''), clients.ip_address),
     ip_source=CASE WHEN NULLIF(EXCLUDED.ip_address,'') IS NOT NULL THEN NULL ELSE clients.ip_source END,
+    ip_seen_at=CASE WHEN NULLIF(EXCLUDED.ip_address,'') IS NOT NULL THEN NOW() ELSE clients.ip_seen_at END,
     interface_name=COALESCE(EXCLUDED.interface_name, clients.interface_name),
     -- The VLAN of this sighting, not one kept from an earlier sighting on
     -- another port: a client seen by ARP on vrrp20 kept VLAN 98 from the
@@ -339,8 +354,8 @@ export async function upsertClients(deviceId: number, deviceName: string, rows: 
     try {
       const res = await query<{ mac_address: string; inserted: boolean }>(
         `INSERT INTO clients (device_id, mac_address, hostname, ip_address, interface_name, vlan_id, tx_bytes, rx_bytes,
-                              signal_strength, client_type, tx_rate_bps, rx_rate_bps, active, last_seen, first_seen)
-         SELECT $1, u.*, TRUE, NOW(), NOW()
+                              signal_strength, client_type, tx_rate_bps, rx_rate_bps, active, last_seen, first_seen, ip_seen_at)
+         SELECT $1, u.*, TRUE, NOW(), NOW(), CASE WHEN NULLIF(u.ip, '') IS NOT NULL THEN NOW() END
            FROM unnest($2::varchar[], $3::varchar[], $4::varchar[], $5::varchar[], $6::int[], $7::bigint[], $8::bigint[],
                        $9::int[], $10::varchar[], $11::bigint[], $12::bigint[])
                 AS u(mac, hostname, ip, iface, vlan, tx, rx, signal, kind, tx_rate, rx_rate)
@@ -359,8 +374,8 @@ export async function upsertClients(deviceId: number, deviceName: string, rows: 
         try {
           const one = await query<{ mac_address: string; inserted: boolean }>(
             `INSERT INTO clients (device_id, mac_address, hostname, ip_address, interface_name, vlan_id, tx_bytes, rx_bytes,
-                                  signal_strength, client_type, tx_rate_bps, rx_rate_bps, active, last_seen, first_seen)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,TRUE,NOW(),NOW())
+                                  signal_strength, client_type, tx_rate_bps, rx_rate_bps, active, last_seen, first_seen, ip_seen_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,TRUE,NOW(),NOW(),CASE WHEN NULLIF($4::varchar, '') IS NOT NULL THEN NOW() END)
             ${CLIENT_UPSERT_SET}
              RETURNING mac_address, (xmax = 0) AS inserted`,
             [deviceId, ...row],
@@ -404,6 +419,11 @@ export class DeviceCollector {
     );
     // Lets the poller cancel this session if its job runs out of time.
     registerPollSession(this);
+  }
+
+  /** A plain API call, for menus the collector has no method for (timed changes, #580). */
+  async exec(path: string, params: Record<string, string> = {}, queries: string[] = []): Promise<Record<string, string>[]> {
+    return this.client.execute(path, params, queries);
   }
 
   /** Set once the poller gave up on this job; see abort(). */
@@ -883,14 +903,14 @@ export class DeviceCollector {
 
   /**
    * Tunnels and PPP (#310): IPsec peers and their live state, PPPoE servers and
-   * clients, active PPP sessions, EoIP, GRE, IPIP and ZeroTier. Nine reads in one round
-   * trip. A menu the device doesn't have counts as empty; any other failure
+   * clients, active PPP sessions, EoIP, GRE, IPIP (and their IPv6 kinds, #627) and
+   * ZeroTier. Twelve reads in one round trip. A menu the device doesn't have counts as empty; any other failure
    * keeps what was stored, as for routing peers.
    */
   async collectTunnels(): Promise<void> {
     const menus = ['/ip/ipsec/peer/print', '/ip/ipsec/active-peers/print', '/interface/pppoe-server/server/print',
       '/ppp/active/print', '/interface/pppoe-client/print', '/interface/eoip/print', '/interface/gre/print', '/interface/ipip/print',
-      '/zerotier/interface/print'];
+      '/zerotier/interface/print', '/interface/eoipv6/print', '/interface/gre6/print', '/interface/ipipv6/print'];
     let lists: Record<string, string>[][];
     try {
       const replies = await this.client.executeMany(menus.map((command) => ({ command })));
@@ -899,8 +919,12 @@ export class DeviceCollector {
     } catch {
       return;
     }
-    const [ipsecPeers, ipsecActive, pppoeServers, pppActive, pppoeClients, eoip, gre, ipip, zerotier] = lists;
+    const [ipsecPeers, ipsecActive, pppoeServers, pppActive, pppoeClients, eoip4, gre4, ipip4, zerotier, eoip6, gre6, ipip6] = lists;
     if (this.modules.clients) await this.storeVpnClients(pppActive ?? [], ipsecActive ?? []);
+    // An IPv6 tunnel is listed as its kind; interface names are unique, so keys don't clash.
+    const eoip = [...(eoip4 ?? []), ...(eoip6 ?? [])];
+    const gre = [...(gre4 ?? []), ...(gre6 ?? [])];
+    const ipip = [...(ipip4 ?? []), ...(ipip6 ?? [])];
     const rows = tunnelsFrom({ ipsecPeers, ipsecActive, pppoeServers, pppActive, pppoeClients, eoip, gre, ipip, zerotier });
     try {
       if (rows.length === 0) {
@@ -954,11 +978,12 @@ export class DeviceCollector {
       })));
       const res = users.length ? await query<{ mac_address: string; inserted: boolean }>(
         `INSERT INTO clients (device_id, mac_address, hostname, ip_address, interface_name, client_type, vpn, vendor,
-                              active, last_seen, first_seen)
-         SELECT $1, x.key, x.name, x.ip, x.iface, 'vpn', x.vpn, '', TRUE, NOW(), NOW()
+                              active, last_seen, first_seen, ip_seen_at)
+         SELECT $1, x.key, x.name, x.ip, x.iface, 'vpn', x.vpn, '', TRUE, NOW(), NOW(), CASE WHEN x.ip IS NOT NULL THEN NOW() END
            FROM jsonb_to_recordset($2::jsonb) AS x(key text, name text, ip text, iface text, vpn jsonb)
          ON CONFLICT (device_id, mac_address) DO UPDATE SET
            hostname = EXCLUDED.hostname, ip_address = COALESCE(EXCLUDED.ip_address, clients.ip_address),
+           ip_seen_at = CASE WHEN EXCLUDED.ip_address IS NOT NULL THEN NOW() ELSE clients.ip_seen_at END,
            interface_name = EXCLUDED.interface_name, client_type = 'vpn', vpn = EXCLUDED.vpn,
            active = TRUE, last_seen = NOW(), first_seen = COALESCE(clients.first_seen, NOW())
          RETURNING mac_address, (xmax = 0) AS inserted`,
@@ -1645,6 +1670,8 @@ export class DeviceCollector {
           address: (r['address'] || '').trim(),
           interface: (r['interface'] || '').trim(),
           dynamic: r['dynamic'] === 'true',
+          // A /32's peer on a point-to-point tunnel, for matching its far end (#627).
+          ...((r['address'] || '').trim().endsWith('/32') && r['network'] ? { network: r['network'].trim() } : {}),
         }))
         .filter((x) => x.address.length > 0);
       await query(
@@ -1653,6 +1680,32 @@ export class DeviceCollector {
       );
     } catch (err) {
       console.error(`[${this.device.name}] Failed to cache IP addresses:`, err);
+    }
+    await this.collectIpv6ForIpam().catch((err) => console.error(`[${this.device.name}] Failed to read IPv6 for IPAM:`, err));
+  }
+
+  /**
+   * IPv6 for IPAM: the device's own IPv6 addresses, and the IPv6 neighbours
+   * it sees (clients, address and MAC). Link-local ones are left out. A device
+   * without the IPv6 package, or with IPv6 off, has neither.
+   */
+  async collectIpv6ForIpam(): Promise<void> {
+    const [addrs, neigh] = await Promise.all([
+      this.client.execute('/ipv6/address/print', { detail: '' }).catch(() => null),
+      this.client.execute('/ipv6/neighbor/print', { detail: '' }).catch(() => null),
+    ]);
+    if (addrs !== null) {
+      const kept = addrs
+        .filter((r) => r['disabled'] !== 'true' && r['invalid'] !== 'true' && r['link-local'] !== 'true')
+        .map((r) => ({ address: (r['address'] || '').trim(), interface: (r['interface'] || '').trim(), dynamic: r['dynamic'] === 'true' }))
+        .filter((x) => x.address && !/^fe80:/i.test(x.address));
+      await query(`UPDATE devices SET ipv6_addresses_jsonb = $1::jsonb WHERE id = $2`, [JSON.stringify(kept), this.device.id]);
+    }
+    if (neigh !== null) {
+      const rows = neigh
+        .filter((r) => r['mac-address'] && r['address'] && !/^fe80:/i.test(r['address']) && r['status'] !== 'failed' && r['status'] !== 'noarp')
+        .map((r) => ({ ip: r['address'].split('%')[0], mac: r['mac-address'], iface: r['interface'] ?? null }));
+      await storeNeighbors6({ deviceId: this.device.id }, (this.device as { site_id?: number | null }).site_id ?? null, rows);
     }
   }
 
@@ -1814,6 +1867,11 @@ export class DeviceCollector {
         && legacyRead !== null;
       const arpEntries = arpRead ?? [];
       const dhcpLeases = dhcpRead ?? [];
+      // IPAM keeps a copy of the static leases (services/ipam), only from a read that worked.
+      if (dhcpRead !== null) {
+        await syncDhcpReservations(this.device.id, (this.device as unknown as { site_id?: number | null }).site_id ?? null, dhcpRead)
+          .catch((e) => console.error(`[${this.device.name}] IPAM lease copy failed:`, (e as Error).message));
+      }
       const wirelessClients = [...(wirelessRead ?? []), ...(legacyRead ?? [])];
       // The name given to a client on the controller (the registration entry's
       // comment), used when DHCP doesn't name it.
@@ -1824,16 +1882,6 @@ export class DeviceCollector {
       }
       const bridgeHosts = bridgeRead ?? [];
 
-      // DHCP hostname + IP lookup
-      const dhcpHostnames: Record<string, string> = {};
-      const dhcpIPs: Record<string, string> = {};
-      for (const lease of dhcpLeases) {
-        const mac = (lease['mac-address'] || '').toLowerCase();
-        if (mac) {
-          dhcpHostnames[mac] = lease['host-name'] || lease['comment'] || '';
-          dhcpIPs[mac] = lease['address'] || '';
-        }
-      }
 
       // Wireless signal / traffic data
       // Field names differ between packages:
@@ -1917,6 +1965,17 @@ export class DeviceCollector {
       }
 
 
+      // DHCP hostname + IP. A MAC with a lease in two subnets (#646) takes the
+      // lease it's live in ARP on, else the one seen most recently, not
+      // whichever the server lists last.
+      const leasePicks = pickLeases(dhcpLeases, (mac) => (arpLive.has(mac) ? arpIPs[mac] : undefined));
+      const dhcpHostnames: Record<string, string> = {};
+      const dhcpIPs: Record<string, string> = {};
+      for (const [mac, l] of leasePicks) {
+        dhcpHostnames[mac] = l.hostname;
+        dhcpIPs[mac] = l.address;
+      }
+
       // Bridge host table — primary client source for switched/bridged devices.
       // RouterOS includes an 'age' field (seconds since last frame seen).
       // On software bridges (CCR, CHR) the table ages out at ~300s, so anything
@@ -1928,7 +1987,7 @@ export class DeviceCollector {
       //     (belt-and-suspenders for CRS hardware whose FDB doesn't self-age)
       //   - Keep all others (missing age field = software bridge, treat as fresh)
       const MAX_BRIDGE_AGE_S = 600;
-      const bridgeHostMap: Record<string, { port: string; vid: number | null }> = {};
+      const hostEntries = new Map<string, HostEntry[]>();
       for (const host of bridgeHosts) {
         if (host['local'] === 'true') continue;
         if (host['dynamic'] === 'false') continue;
@@ -1937,11 +1996,59 @@ export class DeviceCollector {
         const age = host['age'] ? parseInt(host['age'], 10) : 0;
         // Exclude stale hardware-FDB entries: old AND ARP-confirmed offline
         if (age > MAX_BRIDGE_AGE_S && arpFailed.has(mac)) continue;
-        bridgeHostMap[mac] = {
+        if (!hostEntries.has(mac)) hostEntries.set(mac, []);
+        hostEntries.get(mac)!.push({
           port: host['on-interface'] || host['interface'] || '',
           vid: host['vid'] ? parseInt(host['vid'], 10) : null,
-        };
+        });
       }
+      // A MAC listed in more than one VLAN (#646): a client that moved leaves
+      // its old VLAN's entry on the old port until it ages out. The entry that
+      // has just appeared is where it is now; RouterOS 7 gives no age to tell.
+      const previousEntries = lastHostEntries.get(this.device.id);
+      const multi = [...hostEntries].filter(([, list]) => list.length > 1).map(([mac]) => mac);
+      const storedEntry = new Map<string, HostEntry>();
+      // The VLAN the client is live in: this device's live ARP entry on a VLAN
+      // interface, else the VLAN another device in the site has it in along
+      // with its address (the router that routes it), freshest first.
+      const liveVid = new Map<string, number>();
+      if (multi.length) {
+        // Read only when it can matter: a MAC in two VLANs that's live in ARP here.
+        const arpHere = multi.some((m) => arpLive.has(m) && arpInterfaces[m]);
+        const [stored, vlanIfaces, others] = await Promise.all([
+          query<{ mac_address: string; interface_name: string | null; vlan_id: number | null }>(
+            `SELECT LOWER(mac_address) AS mac_address, interface_name, vlan_id FROM clients
+              WHERE device_id = $1 AND mac_address = ANY($2::text[])`,
+            [this.device.id, multi]).catch(() => []),
+          arpHere
+            ? this.client.execute('/interface/vlan/print', { '.proplist': 'name,vlan-id' }).catch(() => [] as Record<string, string>[])
+            : Promise.resolve([] as Record<string, string>[]),
+          query<{ mac_address: string; vlan_id: number }>(
+            `SELECT DISTINCT ON (LOWER(c.mac_address)) LOWER(c.mac_address) AS mac_address, c.vlan_id
+               FROM clients c JOIN devices d ON d.id = c.device_id
+              WHERE c.device_id <> $1 AND LOWER(c.mac_address) = ANY($2::text[]) AND c.active
+                AND c.vlan_id IS NOT NULL AND c.ip_address IS NOT NULL
+                AND d.site_id IS NOT DISTINCT FROM (SELECT site_id FROM devices WHERE id = $1)
+              ORDER BY LOWER(c.mac_address), c.ip_seen_at DESC NULLS LAST, c.last_seen DESC NULLS LAST`,
+            [this.device.id, multi]).catch(() => []),
+        ]);
+        for (const r of stored) if (r.interface_name) storedEntry.set(r.mac_address, { port: r.interface_name, vid: r.vlan_id });
+        for (const r of others) liveVid.set(r.mac_address, r.vlan_id);
+        const vidOf = new Map(vlanIfaces.filter((v) => v['name'] && /^\d+$/.test(v['vlan-id'] ?? ''))
+          .map((v) => [v['name'], Number(v['vlan-id'])]));
+        for (const mac of multi) {
+          const own = arpLive.has(mac) ? vidOf.get(arpInterfaces[mac]) : undefined;
+          if (own != null) liveVid.set(mac, own);
+        }
+      }
+      const bridgeHostMap: Record<string, HostEntry> = {};
+      const seenEntries = new Map<string, Set<string>>();
+      for (const [mac, list] of hostEntries) {
+        bridgeHostMap[mac] = pickHostEntry(list, previousEntries?.get(mac) ?? (previousEntries ? new Set() : undefined),
+          storedEntry.get(mac), liveVid.get(mac));
+        seenEntries.set(mac, new Set(list.map(hostEntryKey)));
+      }
+      if (bridgeRead !== null) lastHostEntries.set(this.device.id, seenEntries);
 
       const allMacs = new Set<string>([
         ...Object.keys(wifiSignal),
@@ -2296,17 +2403,19 @@ export class DeviceCollector {
       if (Object.keys(macIpMap).length === 0) return;
 
       // Enrich client records seen by devices in this device's site: fill in
-      // missing IPs only, so DHCP-assigned addresses that already exist are not
-      // overwritten. Another site's record of the same MAC is another network,
-      // and this address means nothing there (outside review P2-19).
+      // missing IPs, and update the ones an earlier scan filled in (#628), so
+      // DHCP-assigned addresses that already exist are not overwritten, and a
+      // scan's address doesn't stay on a row after the client has moved on.
+      // Another site's record of the same MAC is another network, and this
+      // address means nothing there (outside review P2-19).
       for (const [mac, ip] of Object.entries(macIpMap)) {
         await query(
-          `UPDATE clients c SET ip_address = $1
+          `UPDATE clients c SET ip_address = $1, ip_source = 'mac-scan', ip_seen_at = NOW()
              FROM devices d
             WHERE c.device_id = d.id
               AND d.site_id IS NOT DISTINCT FROM (SELECT site_id FROM devices WHERE id = $3)
               AND c.mac_address = $2
-              AND (c.ip_address IS NULL OR c.ip_address = '')`,
+              AND (c.ip_address IS NULL OR c.ip_address = '' OR c.ip_source = 'mac-scan')`,
           [ip, mac, this.device.id]
         );
       }
@@ -2375,18 +2484,8 @@ export class DeviceCollector {
         const toInterfaceRaw = (nb['interface-name'] || '').trim() || null;
         const toInterface = toInterfaceRaw || null;
 
-        // discovered-by lists protocols that found this neighbor: lldp, cdp, mndp, etc.
-        // Rank them by reliability: lldp (point-to-point) > cdp (also flooded in ROS but
-        // implies same segment) > mndp (MikroTik broadcast, can span entire bridge domain).
-        const discoveredByRaw = (nb['discovered-by'] || '').toLowerCase();
-        let discoveredBy: string;
-        if (discoveredByRaw.includes('lldp'))      discoveredBy = 'lldp';
-        else if (discoveredByRaw.includes('cdp'))  discoveredBy = 'cdp';
-        else if (discoveredByRaw.includes('mndp')) discoveredBy = 'mndp';
-        else                                        discoveredBy = discoveredByRaw || 'mndp';
-        // Store the full RouterOS list in discovered_by (column is VARCHAR(512)); the raw
-        // string can be a long comma-separated list and used to exceed VARCHAR(50).
-        const discoveredByStored = discoveredByRaw || null;
+        // lldp (point-to-point) > cdp > mndp; v6 has no discovered-by (D507).
+        const { linkType: discoveredBy, stored: discoveredByStored } = neighbourProtocol(nb);
 
         // RouterOS v7+ may put an IPv6 link-local in 'address'. Try all known
         // IPv4 field names, split on whitespace/commas in case multiple are packed
@@ -3657,8 +3756,15 @@ export class DeviceCollector {
     if (raw['security.authentication-types']    !== undefined) out['authentication-types']  = raw['security.authentication-types'];
     if (raw['security.passphrase']              !== undefined) out['passphrase']            = raw['security.passphrase'];
     if (raw['security.encryption']              !== undefined) out['encryption']            = raw['security.encryption'];
-    // "inactive" field: true = radio is NOT running
-    if (raw['inactive'] !== undefined && out['running'] === undefined) {
+    // The radio's own settings, so the Radios tab shows them, not defaults.
+    if (raw['configuration.country']            !== undefined) out['country']               = raw['configuration.country'];
+    if (raw['configuration.tx-power']           !== undefined) out['tx-power']              = raw['configuration.tx-power'];
+    if (raw['configuration.antenna-gain']       !== undefined) out['antenna-gain']          = raw['configuration.antenna-gain'];
+    if (raw['configuration.installation']       !== undefined) out['installation']          = raw['configuration.installation'];
+    // Whether it's on the air: "inactive" false. The wifi package's own
+    // "running" is only true while a client is connected (#634), so an idle
+    // radio read as "Enabled, not running".
+    if (raw['inactive'] !== undefined) {
       out['running'] = raw['inactive'] === 'false' ? 'true' : 'false';
     }
     return out;
@@ -4299,11 +4405,30 @@ export class DeviceCollector {
     return `${prefix}${idx}`;
   }
 
-  async setWirelessInterface(name: string, params: Record<string, string>): Promise<void> {
+  /** Whether a wireless interface is a virtual SSID (it has a radio of its own to run on). */
+  private async isVirtualWireless(pkg: 'wifi' | 'wireless', name: string): Promise<boolean> {
+    const menu = pkg === 'wifi' ? '/interface/wifi/print' : '/interface/wireless/print';
+    const row = (await this.client.execute(menu, {}, [`?name=${name}`]).catch(() => [] as Record<string, string>[]))[0];
+    return !!row?.['master-interface'];
+  }
+
+  async setWirelessInterface(name: string, given: Record<string, string>): Promise<void> {
     const pkg = await this.detectWifiPackage();
+    if (pkg === 'none') throw new Error('This device has no wireless package.');
+    const virtual = await this.isVirtualWireless(pkg, name);
     if (pkg === 'wifi') {
-      await this.client.execute('/interface/wifi/set', { '.id': name, ...this.translateToWifiParams(params) });
+      const { set, unset } = wifiInterfaceChange(given, virtual);
+      if (!virtual && (set['channel.width'] || set['channel.band'])) {
+        // Refused here rather than leaving the radio down with "no available channels".
+        const radio = (await this.client.execute('/interface/wifi/radio/print', {}, [`?interface=${name}`]).catch(() => []))[0];
+        const current = (await this.client.execute('/interface/wifi/print', {}, [`?name=${name}`]).catch(() => []))[0];
+        const why = radioRefuses(radio?.['bands'] ?? '', set['channel.band'] ?? current?.['channel.band'] ?? '', set['channel.width']);
+        if (why) throw new Error(`${name}: ${why}`);
+      }
+      if (Object.keys(set).length) await this.client.execute('/interface/wifi/set', { '.id': name, ...set });
+      for (const k of unset) await this.client.execute('/interface/wifi/unset', { numbers: name, 'value-name': k });
     } else {
+      const params = legacyInterfaceChange(given, virtual);
       // Legacy wireless: security lives in a security profile (P2-12). A new
       // passphrase goes into this interface's own profile, which the interface
       // is then pointed at; a shared profile is never changed.
@@ -4345,11 +4470,15 @@ export class DeviceCollector {
     return name;
   }
 
-  async addWirelessInterface(params: Record<string, string>): Promise<void> {
+  async addWirelessInterface(given: Record<string, string>): Promise<void> {
     const pkg = await this.detectWifiPackage();
+    if (pkg === 'none') throw new Error('This device has no wireless package.');
+    // Every new SSID is a virtual one on a radio: RouterOS can't add a radio.
+    if (!given['master-interface']) throw new Error('Choose the radio the SSID goes on.');
     if (pkg === 'wifi') {
-      await this.client.execute('/interface/wifi/add', this.translateToWifiParams(params));
+      await this.client.execute('/interface/wifi/add', wifiInterfaceChange(given, true).set);
     } else {
+      const params = legacyInterfaceChange(given, true);
       // Legacy wireless (P2-12): the SSID is created already pointing at its
       // security profile, which is made first. If that fails, nothing goes on
       // the air. It used to be created open, with a warning afterwards.
@@ -4637,6 +4766,28 @@ export class DeviceCollector {
       rosMajor: Number((rows(6)[0]?.version ?? '7').split('.')[0]) || 7,
       vpn: { l2tp: enabled(7), pptp: enabled(8), ovpn: enabled(9), sstp: enabled(10), ovpnPort: rows(9)[0]?.port || null },
       fasttrackHwOffload: hasArg(rows(11), 'hw-offload'),
+    };
+  }
+
+  /**
+   * Interface and interface-list names, for picking them in a firewall or NAT
+   * rule (#600). The built-in lists (all, none, dynamic, static) come last.
+   */
+  async getInterfaceNames(): Promise<{ interfaces: string[]; interface_lists: string[] }> {
+    const res = await this.client.executeMany([
+      { command: '/interface/print', params: { '.proplist': 'name' } },
+      { command: '/interface/list/print', params: { '.proplist': 'name,builtin' } },
+    ]);
+    if (res[0].error) throw res[0].error;
+    const byName = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true });
+    const lists = (res[1]?.rows ?? []).filter((r) => r.name);
+    const builtin = (r: Record<string, string>) => r.builtin === 'true' || ['all', 'none', 'dynamic', 'static'].includes(r.name);
+    return {
+      interfaces: (res[0].rows ?? []).map((r) => r.name).filter(Boolean).sort(byName),
+      interface_lists: [
+        ...lists.filter((r) => !builtin(r)).map((r) => r.name).sort(byName),
+        ...lists.filter(builtin).map((r) => r.name),
+      ],
     };
   }
 
@@ -5337,8 +5488,12 @@ export class DeviceCollector {
    * in one round trip: the IPsec menus, GRE interfaces, addresses, the
    * firewall, and only the routes and address-list entries that concern the
    * tunnel. Never the identities' secrets, nor GRE's ipsec-secret.
+   *
+   * `farSubnets` are the other end's networks: routes to them, and the static
+   * routes, show where their traffic goes now (#605). Not every route: a
+   * router with a full BGP table would take minutes to list it.
    */
-  async readIpsec(name: string, subnets: string[]): Promise<IpsecLive> {
+  async readIpsec(name: string, subnets: string[], farSubnets: string[] = []): Promise<IpsecLive> {
     const base = tunnelBase(name);
     const lists = [`${base}-local`, `${base}-remote`, `${base}-peers`];
     const reads = [
@@ -5349,6 +5504,8 @@ export class DeviceCollector {
       { command: '/ip/address/print' }, { command: '/ip/firewall/filter/print' }, { command: '/ip/firewall/nat/print' },
       { command: '/ip/route/print', queries: [`?comment=${tunnelComment(name)}`] },
       ...subnets.map((s) => ({ command: '/ip/route/print', queries: [`?dst-address=${s}`] })),
+      ...farSubnets.map((s) => ({ command: '/ip/route/print', params: { '.proplist': ROUTE_PROPS }, queries: [`?dst-address=${s}`] })),
+      ...(farSubnets.length ? [{ command: '/ip/route/print', params: { '.proplist': ROUTE_PROPS }, queries: ['?static=true'] }] : []),
     ];
     const started = Date.now();
     const replies = await this.client.executeMany(reads, { timeoutMs: IPSEC_READ_TIMEOUT_MS });
@@ -5371,7 +5528,7 @@ export class DeviceCollector {
     }], { timeoutMs: IPSEC_READ_TIMEOUT_MS });
     if (listReply.error) throw listReply.error;
     // Indexes: 0-4 IPsec, 5 GRE, 6 addresses, 7 filter, 8 NAT, 9.. routes.
-    const routeRows = replies.slice(9, 10 + subnets.length).flatMap((_, i) => rows(9 + i));
+    const routeRows = replies.slice(9).flatMap((_, i) => rows(9 + i));
     const seen = new Set<string>();
     return {
       profiles: rows(0), proposals: rows(1), peers: rows(2), identities: rows(3), policies: rows(4), gre: rows(5),
@@ -5407,6 +5564,42 @@ export class DeviceCollector {
   }
 
   /** One write from utils/ipsecSetup's plan: only its menus, and only add, set and remove. */
+  /**
+   * What a site-to-site WireGuard tunnel (#626) needs to know about this
+   * device, in one round trip: WireGuard interfaces and peers (public keys
+   * only, never a private or pre-shared key), addresses, the firewall, the
+   * tunnel's routes and the ones to the other end's networks, and OSPF.
+   */
+  async readWireguardSetup(name: string, farSubnets: string[]): Promise<WgLive> {
+    const reads = [
+      { command: '/interface/wireguard/print', params: { '.proplist': '.id,name,listen-port,mtu,comment,disabled,running,public-key' } },
+      { command: '/interface/wireguard/peers/print', params: { '.proplist': '.id,interface,public-key,allowed-address,endpoint-address,endpoint-port,persistent-keepalive,comment,disabled,dynamic' } },
+      { command: '/ip/address/print' }, { command: '/ip/firewall/filter/print' }, { command: '/ip/firewall/nat/print' },
+      { command: '/ip/route/print', params: { '.proplist': ROUTE_PROPS }, queries: [`?comment=${wgComment(name)}`] },
+      ...farSubnets.map((s) => ({ command: '/ip/route/print', params: { '.proplist': ROUTE_PROPS }, queries: [`?dst-address=${s}`] })),
+      ...(farSubnets.length ? [{ command: '/ip/route/print', params: { '.proplist': ROUTE_PROPS }, queries: ['?static=true'] }] : []),
+    ];
+    const replies = await this.client.executeMany(reads, { timeoutMs: IPSEC_READ_TIMEOUT_MS });
+    const rows = (i: number) => { const r = replies[i]; if (r.error) throw r.error; return r.rows ?? []; };
+    const seen = new Set<string>();
+    const routes = replies.slice(5).flatMap((_, i) => rows(5 + i)).filter((r) => !seen.has(r['.id']) && !!seen.add(r['.id']));
+    // OSPF where the device has it; a read that fails is "not known", not "none".
+    const ospf = await this.client.executeMany([
+      { command: '/routing/ospf/instance/print' }, { command: '/routing/ospf/area/print' }, { command: '/routing/ospf/interface-template/print' },
+    ], { timeoutMs: IPSEC_READ_TIMEOUT_MS }).catch(() => null);
+    const o = (i: number) => (ospf && !ospf[i].error ? ospf[i].rows ?? [] : null);
+    return {
+      interfaces: rows(0), peers: rows(1), addresses: rows(2), filter: rows(3), nat: rows(4), routes,
+      ospfInstances: o(0), ospfAreas: o(1), ospfTemplates: o(2),
+    };
+  }
+
+  async writeWireguardSetup(command: string, params: Record<string, string>): Promise<void> {
+    const m = /^(.*)\/(add|set|remove)$/.exec(command);
+    if (!m || !WG_WRITE_PATHS.has(m[1])) throw new Error(`Not a WireGuard setup write: ${command}`);
+    await this.client.execute(command, params);
+  }
+
   async writeIpsec(command: string, params: Record<string, string>): Promise<void> {
     const m = /^(.*)\/(add|set|remove)$/.exec(command);
     if (!m || !IPSEC_WRITE_PATHS.has(m[1])) throw new Error(`Not an IPsec setup write: ${command}`);
@@ -5463,6 +5656,8 @@ export class DeviceCollector {
       { command: '/interface/bridge/port/print', params: { '.proplist': '.id,interface,bridge,pvid,dynamic' } },
       { command: '/interface/bridge/vlan/print', params: { '.proplist': '.id,bridge,vlan-ids,tagged,untagged,dynamic' } },
       { command: '/system/package/print', params: { '.proplist': 'name,disabled' } },
+      // Site Wi-Fi's weak-signal rules, and the AP's own they go after.
+      ...(wifi ? [{ command: '/interface/wifi/access-list/print' }] : []),
     ]);
     const rows = (i: number) => { const r = replies[i]; if (r.error) throw r.error; return r.rows ?? []; };
     const packages = replies[5].rows ?? [];
@@ -5473,6 +5668,7 @@ export class DeviceCollector {
       radios: wifi ? (replies[1].rows ?? []) : [],
       securityProfiles: wifi ? [] : rows(1),
       bridges: rows(2), bridgePorts: rows(3), bridgeVlans: rows(4),
+      accessList: wifi ? rows(6) : [],
     };
   }
 
@@ -6139,7 +6335,7 @@ export class DeviceCollector {
     replaceTagged = false,
     /** A trunk that drops untagged frames instead of putting them in the PVID's VLAN. */
     taggedOnly = false
-  ): Promise<{ notRemoved: number[] }> {
+  ): Promise<{ notRemoved: number[]; mvrp?: boolean }> {
     const bridgePorts = await this.client
       .execute('/interface/bridge/port/print', {}, [`?interface=${portName}`])
       .catch(() => []);
@@ -6158,6 +6354,14 @@ export class DeviceCollector {
 
     const bridge = bridgePortEntry?.['bridge'] || '';
     if (!bridge) return { notRemoved: [] };
+
+    // A bridge running MVRP (#637) registers its VLANs itself: the port's PVID
+    // puts it in its VLAN, and MVRP carries the VLANs over the trunks. So
+    // nothing is added to the bridge's VLAN table, which is MVRP's to keep;
+    // the port is still taken off the VLANs it leaves.
+    const mvrp = await this.client.execute('/interface/bridge/print', {}, [`?name=${bridge}`])
+      .then((r) => ['true', 'yes'].includes(String((r[0] as Record<string, string> | undefined)?.['mvrp'] ?? '')))
+      .catch(() => false);
 
     const applyVlan = async (vlanId: number, portRole: 'tagged' | 'untagged'): Promise<void> => {
       const existing = await this.client
@@ -6184,14 +6388,16 @@ export class DeviceCollector {
       });
     };
 
-    for (const vlanId of taggedVlans) await applyVlan(vlanId, 'tagged');
-    for (const vlanId of untaggedVlans) await applyVlan(vlanId, 'untagged');
+    if (!mvrp) {
+      for (const vlanId of taggedVlans) await applyVlan(vlanId, 'tagged');
+      for (const vlanId of untaggedVlans) await applyVlan(vlanId, 'untagged');
+    }
 
     // Removal runs after the additions, so the port is never briefly on fewer
     // VLANs than both the old and new configuration agree on (#165). An access
     // port leaves every VLAN but its PVID's: left tagged on them, it kept
     // sending them out tagged and still read as a trunk.
-    if (!replaceTagged && role !== 'access') return { notRemoved: [] };
+    if (!replaceTagged && role !== 'access') return { notRemoved: [], ...(mvrp ? { mvrp } : {}) };
     const rows = await this.client
       .execute('/interface/bridge/vlan/print', {}, [`?bridge=${bridge}`])
       .catch(() => []);
@@ -6205,7 +6411,7 @@ export class DeviceCollector {
         '.id': w.id, tagged: w.tagged, untagged: w.untagged,
       });
     }
-    return { notRemoved: plan.mixed };
+    return { notRemoved: plan.mixed, ...(mvrp ? { mvrp } : {}) };
   }
 
   /**
@@ -6414,6 +6620,23 @@ export class DeviceCollector {
   }
 
   /** A bridge port's own settings, by its interface (#449). Static entries only. */
+  /**
+   * One horizon on several bridge ports (#590), from one read of the port
+   * list. Ports that aren't bridge ports are skipped and returned.
+   */
+  async setBridgePortsHorizon(ifaces: string[], horizon: string): Promise<{ set: string[]; skipped: string[] }> {
+    const ports = (await this.client.execute('/interface/bridge/port/print'))
+      .filter((p) => p['dynamic'] !== 'true');
+    const set: string[] = []; const skipped: string[] = [];
+    for (const iface of ifaces) {
+      const port = ports.find((p) => p['interface'] === iface);
+      if (!port?.['.id']) { skipped.push(iface); continue; }
+      await this.setItem('/interface/bridge/port', port['.id'], { horizon });
+      set.push(iface);
+    }
+    return { set, skipped };
+  }
+
   async updateBridgePort(iface: string, fields: Record<string, string>): Promise<void> {
     const port = (await this.client.execute('/interface/bridge/port/print'))
       .find((p) => p['interface'] === iface && p['dynamic'] !== 'true');
@@ -6981,10 +7204,17 @@ export class DeviceCollector {
     await this.client.execute(
       '/system/package/update/check-for-updates', {}, [], { timeoutMs: UPDATE_CHECK_TIMEOUT_MS }
     );
-    // Give the device a moment to settle the result before reading it back.
-    await new Promise<void>((resolve) => setTimeout(resolve, 3000));
-    const result = await this.client.execute('/system/package/update/print');
-    const status = (result[0] as Record<string, string>) || {};
+    // Read the result back once the router has it (#586): some answer the
+    // check before it's done, and a fixed 3-second wait read "finding out
+    // latest version..." on a slower router, which looked like no update.
+    let status: Record<string, string> = {};
+    const deadline = Date.now() + UPDATE_SETTLE_MS;
+    for (let first = true; first || Date.now() < deadline; first = false) {
+      await new Promise<void>((resolve) => setTimeout(resolve, first ? 1500 : 2000));
+      const result = await this.client.execute('/system/package/update/print');
+      status = (result[0] as Record<string, string>) || {};
+      if (updateCheckSettled(status)) break;
+    }
     if (status['channel']) {
       await query(`UPDATE devices SET reported_update_channel = $1 WHERE id = $2`, [status['channel'], this.device.id])
         .catch(() => {});
@@ -7028,6 +7258,15 @@ export class DeviceCollector {
       }
     );
     return { status: latestFromStream(rows), peakPercent: peakPercent(rows), rows: rows.length };
+  }
+
+  /**
+   * Stop a RouterOS download in progress (#586). Nothing is installed until a
+   * reboot, so a download can be stopped safely; a download running on
+   * another connection ends when this is sent.
+   */
+  async cancelUpdateDownload(): Promise<void> {
+    await this.client.execute('/system/package/update/cancel');
   }
 
   /** The device's current update status, parsed. */
@@ -7337,18 +7576,21 @@ export class DeviceCollector {
   async getOspfData(): Promise<{
     instances: Record<string, string>[];
     areas: Record<string, string>[];
+    ranges: Record<string, string>[];
     interfaceTemplates: Record<string, string>[];
     neighbors: Record<string, string>[];
   }> {
-    const [instances, areas, interfaceTemplates, neighbors] = await Promise.all([
+    const [instances, areas, ranges, interfaceTemplates, neighbors] = await Promise.all([
       this.client.execute('/routing/ospf/instance/print', { detail: '' }).catch(() => [] as Record<string, string>[]),
       this.client.execute('/routing/ospf/area/print', { detail: '' }).catch(() => [] as Record<string, string>[]),
+      // Area ranges (#606): the summaries an area border router advertises.
+      this.client.execute('/routing/ospf/area/range/print', { detail: '' }).catch(() => [] as Record<string, string>[]),
       // ROS7 uses interface-template, ROS6 uses interface
       this.client.execute('/routing/ospf/interface-template/print', { detail: '' })
         .catch(() => this.client.execute('/routing/ospf/interface/print', { detail: '' }).catch(() => [] as Record<string, string>[])),
       this.client.execute('/routing/ospf/neighbor/print', { detail: '' }).catch(() => [] as Record<string, string>[]),
     ]);
-    return { instances, areas, interfaceTemplates, neighbors };
+    return { instances, areas, ranges, interfaceTemplates, neighbors };
   }
 
   /** IS-IS on one device (#564): instances, interfaces, adjacencies and the link-state database. */
@@ -7373,7 +7615,15 @@ export class DeviceCollector {
     await this.client.execute('/routing/ospf/instance/add', params);
   }
 
+  /** Remove an OSPF instance, but not while an area still belongs to it (#629). */
   async removeOspfInstance(id: string): Promise<void> {
+    const inst = (await this.client.execute('/routing/ospf/instance/print')).find((i) => i['.id'] === id);
+    if (!inst) throw new Error('That OSPF instance is no longer on the device.');
+    const areas = (await this.client.execute('/routing/ospf/area/print').catch(() => [] as Record<string, string>[]))
+      .filter((a) => a['instance'] === inst['name']);
+    if (areas.length) {
+      throw new Error(`OSPF instance ${inst['name']} still has ${areas.length} area${areas.length === 1 ? '' : 's'} (${areas.map((a) => a['name']).join(', ')}): remove ${areas.length === 1 ? 'it' : 'them'} first.`);
+    }
     await this.client.execute('/routing/ospf/instance/remove', { '.id': id });
   }
 
@@ -7388,23 +7638,52 @@ export class DeviceCollector {
     await this.client.execute('/routing/ospf/area/remove', { '.id': id });
   }
 
+  /**
+   * Change an area (#606): what the form left empty goes back to RouterOS's
+   * default, first, as RouterOS won't make an area normal while it still has
+   * no-summaries.
+   */
+  async setOspfArea(id: string, params: Record<string, string>, unset: string[]): Promise<void> {
+    for (const k of unset) await this.client.execute('/routing/ospf/area/unset', { numbers: id, 'value-name': k }).catch(() => undefined);
+    await this.client.execute('/routing/ospf/area/set', { '.id': id, ...params });
+  }
+
+  async addOspfRange(params: Record<string, string>): Promise<void> {
+    await this.client.execute('/routing/ospf/area/range/add', params);
+  }
+
+  async setOspfRange(id: string, params: Record<string, string>, unsetCost: boolean): Promise<void> {
+    await this.client.execute('/routing/ospf/area/range/set', { '.id': id, ...params });
+    if (unsetCost) await this.client.execute('/routing/ospf/area/range/unset', { numbers: id, 'value-name': 'cost' }).catch(() => undefined);
+  }
+
+  async removeOspfRange(id: string): Promise<void> {
+    await this.client.execute('/routing/ospf/area/range/remove', { '.id': id });
+  }
+
   async getBgpData(): Promise<{
     connections: Record<string, string>[];
     sessions: Record<string, string>[];
     templates: Record<string, string>[];
     /** RouterOS 7.20+ (and 6): the instances, which carry the local AS. */
     instances: Record<string, string>[];
+    /** RouterOS 6 peers: no advertised-networks list, local address or affinity on them (#629). */
+    ros6: boolean;
+    /** RouterOS 7.20 and later: instances carry the AS, and MTM can add and change them (#629). */
+    instanceMenu: boolean;
   }> {
     // ROS7 uses /routing/bgp/connection, ROS6 uses /routing/bgp/peer
+    let ros6 = false;
     const [connections, sessions, templates] = await Promise.all([
       this.client.execute('/routing/bgp/connection/print', { detail: '' })
-        .catch(() => this.client.execute('/routing/bgp/peer/print', { detail: '' }).catch(() => [] as Record<string, string>[])),
+        .catch(() => { ros6 = true; return this.client.execute('/routing/bgp/peer/print', { detail: '' }).catch(() => [] as Record<string, string>[]); }),
       this.client.execute('/routing/bgp/session/print', { detail: '' }).catch(() => [] as Record<string, string>[]),
       this.client.execute('/routing/bgp/template/print', { detail: '' })
         .catch(() => this.client.execute('/routing/bgp/instance/print', { detail: '' }).catch(() => [] as Record<string, string>[])),
     ]);
-    const instances = await this.client.execute('/routing/bgp/instance/print').catch(() => [] as Record<string, string>[]);
-    return { connections, sessions, templates, instances };
+    let instanceMenu = !ros6;
+    const instances = await this.client.execute('/routing/bgp/instance/print').catch(() => { instanceMenu = false; return [] as Record<string, string>[]; });
+    return { connections, sessions, templates, instances, ros6, instanceMenu };
   }
 
   /**
@@ -7420,13 +7699,16 @@ export class DeviceCollector {
   async addBgpConnection(c: BgpConnectionInput): Promise<{ instanceCreated?: string }> {
     const trapOr = <T>(fallback: T) => (e: unknown) => (e instanceof RouterOSTrapError ? fallback : Promise.reject(e));
     const ros7 = await this.client.execute('/routing/bgp/connection/print').then(() => true, trapOr(false));
+    // A new connection only needs what was given: nothing to clear.
     if (!ros7) {
+      if (!c.remoteAs) throw new Error('Enter the remote AS: RouterOS 6 needs it.');
       await this.client.execute('/routing/bgp/peer/add', {
-        name: c.name, 'remote-address': c.remoteAddress, 'remote-as': c.remoteAs,
+        name: c.name, 'remote-address': c.remoteAddress, 'remote-as': c.remoteAs, ...bgpOptionParams(c.options, true).set,
       });
       return {};
     }
-    const base = { name: c.name, 'remote.address': c.remoteAddress, 'remote.as': c.remoteAs, 'local.role': c.role };
+    // No remote AS: RouterOS 7 takes the one the peer gives (#629).
+    const base = { name: c.name, 'remote.address': c.remoteAddress, ...(c.remoteAs ? { 'remote.as': c.remoteAs } : {}), 'local.role': c.role, ...bgpOptionParams(c.options).set };
     const instances = await this.client.execute('/routing/bgp/instance/print').then((r) => r, trapOr(null));
     if (instances === null) {
       if (!c.localAs) throw new Error('Enter the local AS: this RouterOS version sets it on each connection.');
@@ -7451,9 +7733,97 @@ export class DeviceCollector {
     return { instanceCreated };
   }
 
+  /**
+   * Change a connection (#629): its peer, role and options. Its instance and
+   * local AS stay as they are. A filter or affinity left empty is unset.
+   */
+  async editBgpConnection(id: string, c: BgpConnectionInput): Promise<void> {
+    const trapOr = <T>(fallback: T) => (e: unknown) => (e instanceof RouterOSTrapError ? fallback : Promise.reject(e));
+    const ros7 = await this.client.execute('/routing/bgp/connection/print').then(() => true, trapOr(false));
+    const menu = ros7 ? '/routing/bgp/connection' : '/routing/bgp/peer';
+    const { set, unset } = bgpOptionParams(c.options, !ros7);
+    if (!ros7 && !c.remoteAs) throw new Error('Enter the remote AS: RouterOS 6 needs it.');
+    const peer: Record<string, string> = ros7
+      ? { name: c.name, 'remote.address': c.remoteAddress, ...(c.remoteAs ? { 'remote.as': c.remoteAs } : {}), 'local.role': c.role }
+      : { name: c.name, 'remote-address': c.remoteAddress, 'remote-as': c.remoteAs! };
+    if (ros7 && !c.remoteAs) unset.push('remote.as');
+    await this.client.execute(`${menu}/set`, { '.id': id, ...peer, ...set });
+    for (const name of unset) await this.client.execute(`${menu}/unset`, { numbers: id, 'value-name': name });
+  }
+
+  // ─── BGP instances (#629): RouterOS 7.20 and later ───────────────────────
+
+  async addBgpInstance(i: BgpInstanceInput): Promise<void> {
+    await this.client.execute('/routing/bgp/instance/add', {
+      name: i.name, as: i.as, ...(i.routerId ? { 'router-id': i.routerId } : {}), ...(i.comment ? { comment: i.comment } : {}),
+    });
+  }
+
+  /**
+   * Change an instance's AS, router ID or comment. Its name stays: the
+   * connections in it name it. A router ID or comment left empty is unset.
+   */
+  async setBgpInstance(id: string, i: BgpInstanceInput): Promise<void> {
+    const inst = (await this.client.execute('/routing/bgp/instance/print')).find((x) => x['.id'] === id);
+    if (!inst) throw new Error('That BGP instance is no longer on the device.');
+    if (inst['name'] !== i.name) throw new Error('An instance can\'t be renamed: its connections name it.');
+    await this.client.execute('/routing/bgp/instance/set', {
+      '.id': id, as: i.as, ...(i.routerId ? { 'router-id': i.routerId } : {}), ...(i.comment ? { comment: i.comment } : {}),
+    });
+    if (!i.routerId) await this.client.execute('/routing/bgp/instance/unset', { numbers: id, 'value-name': 'router-id' });
+    if (!i.comment && inst['comment']) await this.client.execute('/routing/bgp/instance/set', { '.id': id, comment: '' });
+  }
+
+  /**
+   * Remove an instance, but never one a connection still belongs to:
+   * RouterOS removes it all the same and leaves the connection broken.
+   */
+  async removeBgpInstance(id: string): Promise<void> {
+    const inst = (await this.client.execute('/routing/bgp/instance/print')).find((x) => x['.id'] === id);
+    if (!inst) throw new Error('That BGP instance is no longer on the device.');
+    const used = (await this.client.execute('/routing/bgp/connection/print')).filter((c) => c['instance'] === inst['name']);
+    if (used.length) {
+      throw new Error(`BGP instance ${inst['name']} still has ${used.length} connection${used.length === 1 ? '' : 's'} (${used.map((c) => c['name']).join(', ')}): remove ${used.length === 1 ? 'it' : 'them'} first.`);
+    }
+    await this.client.execute('/routing/bgp/instance/remove', { '.id': id });
+  }
+
   async removeBgpConnection(id: string): Promise<void> {
     await this.client.execute('/routing/bgp/connection/remove', { '.id': id })
       .catch(() => this.client.execute('/routing/bgp/peer/remove', { '.id': id }));
+  }
+
+  /**
+   * BFD (#629): RouterOS 7's /routing/bfd/configuration (which interfaces and
+   * addresses run it, and how fast) and its sessions. RouterOS 6 keeps it per
+   * interface under /routing/bfd/interface, read only here.
+   */
+  async getBfdData(): Promise<{ configurations: Record<string, string>[]; sessions: Record<string, string>[]; ros6: boolean }> {
+    const trapOr = <T>(fallback: T) => (e: unknown) => (e instanceof RouterOSTrapError ? fallback : Promise.reject(e));
+    const conf = await this.client.execute('/routing/bfd/configuration/print').then((r) => r, trapOr(null));
+    if (conf === null) {
+      const ifaces = await this.client.execute('/routing/bfd/interface/print').then((r) => r, trapOr([] as Record<string, string>[]));
+      const neighbors = await this.client.execute('/routing/bfd/neighbor/print').then((r) => r, trapOr([] as Record<string, string>[]));
+      return { configurations: ifaces, sessions: neighbors, ros6: true };
+    }
+    const sessions = await this.client.execute('/routing/bfd/session/print').then((r) => r, trapOr([] as Record<string, string>[]));
+    return { configurations: conf, sessions, ros6: false };
+  }
+
+  async addBfdConfiguration(params: Record<string, string>): Promise<void> {
+    await this.client.execute('/routing/bfd/configuration/add', params);
+  }
+
+  /** Change one: what's given is set, and a setting left empty goes back to RouterOS's default. */
+  async setBfdConfiguration(id: string, params: Record<string, string>): Promise<void> {
+    await this.client.execute('/routing/bfd/configuration/set', { '.id': id, ...params });
+    for (const name of ['addresses', 'min-rx', 'min-tx', 'multiplier']) {
+      if (params[name] === undefined) await this.client.execute('/routing/bfd/configuration/unset', { numbers: id, 'value-name': name });
+    }
+  }
+
+  async removeBfdConfiguration(id: string): Promise<void> {
+    await this.client.execute('/routing/bfd/configuration/remove', { '.id': id });
   }
 
   async getRoutingTablesData(): Promise<Record<string, string>[]> {
@@ -7945,6 +8315,17 @@ export class DeviceCollector {
 
   async removeWireGuardPeer(id: string): Promise<void> {
     await this.client.execute('/interface/wireguard/peers/remove', { '.id': id });
+  }
+
+  /** /ip ssh settings, for whether the router forwards connections as a jump host (#567). Throws when they can't be read. */
+  async getSshSettings(): Promise<Record<string, string>> {
+    const rows = await this.client.execute('/ip/ssh/print');
+    return rows[0] ?? {};
+  }
+
+  /** Set /ip ssh forwarding-enabled, which a jump host needs (#567). */
+  async setSshForwarding(value: string): Promise<void> {
+    await this.client.execute('/ip/ssh/set', { 'forwarding-enabled': value });
   }
 
   // Traffic Flow (NetFlow/IPFIX export) ─────────────────────────────────────────

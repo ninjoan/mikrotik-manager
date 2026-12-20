@@ -1,7 +1,8 @@
 # Devices
 
-The device list is the front door to everything else. This page covers getting devices in,
-what each tab of a device does, and the parts that write to hardware.
+Open **Inventory → Devices** to see your devices. If Devices expands into type shortcuts,
+choose **All Devices** for the full list in the current site or group. This guide covers
+getting devices in, the tabs on a device, and actions that write to hardware.
 
 ## Adding devices
 
@@ -18,6 +19,9 @@ configured one is simply registered. See [Adopting devices](adoption.md).
 **+ Add Device** is the manual route when discovery cannot see it: address, credentials, and
 optionally a [credential preset](#device-credentials) so the same username and password are not
 retyped per device.
+
+**Connect remote site** adds a router behind NAT that the manager can't reach: it dials a managed
+hub over WireGuard and is reached through it. See [Remote sites](remote-sites.md).
 
 **Site** chooses the [site](sites.md) it joins: the one in view to begin with, or with a group in
 view, that group's first site. A fleet-wide account can pick **New site…** to make one on the
@@ -167,6 +171,12 @@ IPv4 devices work the same either way.
 **Try All** runs a bulk add across every discovered device as a server-side job. It survives a
 closed browser tab and reports progress and failures per device.
 
+A discovered device that's already managed is marked **managed** with that device's name, and
+isn't offered for adding. It's recognized by any of its MACs anywhere, or by its address or
+name when the managed device is in the same site as the device that heard it, or reached the
+same way (the same jump host, or both directly). So sites behind their own jump hosts can reuse
+the same private addresses: a new site's devices aren't taken for another site's (#640).
+
 ### Importing from CSV
 
 **Import CSV** on the Devices page adds up to 500 devices from a spreadsheet.
@@ -219,9 +229,9 @@ The import runs as the same server-side job as **Try All**, so the tab can be cl
 
 ## Device credentials
 
-**Operations → Credentials** holds credential presets: a RouterOS username and password (and
-optionally SSH login) saved once and picked when adding devices. Passwords are encrypted and
-never sent back to the browser.
+Use **Security & Access → Credentials** to save a RouterOS username and password, with an
+optional SSH login and [SSH key](ssh-keys.md#a-key-you-already-have), as a preset. Select the preset when you add a device. Passwords are
+encrypted and never sent back to the browser.
 
 A preset is either **fleet-wide** or belongs to **one site**:
 
@@ -307,7 +317,7 @@ To fix it, `/user set [find name=<user>] group=full`. If you'd rather use a grou
 Change Guard needs `read`, `write`, `test`, `api` and `policy` (tested on RouterOS 7.24.5:
 saving the restore point, and a revert firing and restoring it).
 
-If the login has to stay in the `write` group, set **Settings → General → Change Guard → How it
+If the login has to stay in the `write` group, set **Settings → Change Control → Change Guard → How it
 reverts** to **Targeted, no reboot** ([script mode](change-guard.md#settings)): it needs no
 `policy` permission and never reboots.
 Changes script mode doesn't cover still need a binary restore point, so those stay unprotected
@@ -360,11 +370,12 @@ device types — see [Bulk commands](commands.md) for selecting a fleet by tag.
 To tag many devices at once, tick them in the list (the box in the header selects every device
 the current filters show), then choose **Add tag…** or **Remove tag…** in the bar that appears.
 Tags can also be picked when adding a device, and set per row in a [CSV import](#importing-from-csv).
-Tags themselves are created under **Settings → Tags**.
+Fleet admins create tags under **Settings → Tags**. When no tags exist, **Create a tag**
+opens that tab from the device tag picker or the bulk tag bar.
 
-## Status colours
+## Status colors
 
-| Colour | Meaning |
+| Color | Meaning |
 |---|---|
 | Green | Online |
 | Amber | **Degraded**: online, but a power supply or fan reports a failure, or a temperature is at or over the limit |
@@ -434,7 +445,7 @@ history, uptime figures and reports keep every outage. **Snooze** instead hides 
 | **VLANs** | The bridge VLAN table, copying VLANs between switches, and VLAN interfaces (`/interface vlan`) with their parent and addresses, which you can add, edit and remove |
 | **802.1X** | Port authentication on switches and routers, with RADIUS from User Manager or your own server. See [802.1X](#8021x) |
 | **Routing** | IPv4 and IPv6 routes, routing rules, OSPF, IS-IS, BGP, routing tables and filters |
-| **Firewall** | Filter and NAT rules and address lists, for IPv4 and IPv6 (the **IPv4** / **IPv6** switch at the top), with reordering and counters, and [Quick rules](#quick-firewall-rules). IPv6 NAT needs RouterOS 7 |
+| **Firewall** | Filter and NAT rules and address lists, for IPv4 and IPv6 (the **IPv4** / **IPv6** switch at the top), with reordering and counters, [several filter rules at once](#several-firewall-rules-at-once) and [Quick rules](#quick-firewall-rules). IPv6 NAT needs RouterOS 7 |
 | **Security** | Baseline hardening checks and the posture score |
 | **Bandwidth** | Queues (traffic shaping) and FastTrack. See [Bandwidth queues and FastTrack](#bandwidth-queues-and-fasttrack) |
 | **Connections** | The live connection tracking table: the total, and the first 200, 500 or 2,000 connections, filtered by protocol on the router. A busy router isn't asked for its whole table, and refreshing is on request unless you turn on auto-refresh (#300). Every column sorts, ports included (before 0.71.0, RouterOS 7.24's ports were missing) |
@@ -463,7 +474,9 @@ The Config tab edits the first two NTP servers and keeps any others the device h
 Clearing a field clears it on the device. Emptying a firewall or NAT rule's address, port or
 comment, a queue's comment, or a WireGuard peer's endpoint removes that setting from the item.
 Switching a rule's source or destination between an address and an address list removes the
-other one. Before 0.24.39 an emptied field was left out of the save and the device kept the old
+other one. The same goes for a rule's in and out interface: each can be an **Interface** or an
+**Interface List** (WAN, LAN or your own), with **Not** to match everything except it, in filter
+rules and every NAT pattern. Before 0.24.39 an emptied field was left out of the save and the device kept the old
 value, while the page showed it gone.
 
 On a switch port, changing flow control in one direction leaves the other direction alone.
@@ -518,6 +531,12 @@ form offers **Make static**, or the limit stays behind when the client gets anot
 
 ## Device graphs
 
+The **CPU Load** and **Memory** cards on a device's **Overview** show current usage and five-minute peaks over the last hour. Hover over or tap a chart, or focus it and use the arrow keys, to see the reading and its timestamp. Memory history includes the amount of RAM used. Gaps in the graphs indicate missing samples. The **Uptime** card shows the elapsed time since boot and the boot timestamp when known. The **Version** card lists RouterOS and RouterBOOT separately.
+
+Select the **CPU Load** or **Memory** title to open its section in **Graphs**. Select a timestamped
+reading under either chart to mark that time across the graphs, so you can compare CPU, memory,
+traffic, and connections. **Clear time** removes the marker.
+
 The **Graphs** tab (#402) shows a device's history in sections, each with a one-line summary in its
 header. Click a header to fold a section, or use the chips at the top to hide ones you don't need;
 both are remembered in your browser. Sections only appear where the device has the data: a switch
@@ -550,6 +569,25 @@ the Connections section draws it:
 /ip firewall mangle add chain=prerouting connection-state=new action=passthrough comment=mtm:new-conn
 ```
 
+## Several firewall rules at once
+
+On the **Firewall** tab, tick the filter rules to change, then pick what to do from the bar above
+the table ([#591](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/591)):
+
+- **Enable** or **Disable** them.
+- **Move…** them to the top, to the bottom, or before another rule. They keep their order, and
+  stay below RouterOS's own dynamic rules at the top.
+- **Comment…** sets the same comment on all of them; leave it empty to clear their comments.
+- **Delete** them, after a confirmation.
+
+The box in the table's header ticks every rule shown. Only the rules on screen change: with a
+chain or **Logged** filter on, ticked rules it hides are left alone. Dynamic rules can't be
+ticked, as RouterOS makes them itself.
+
+Each action is one change under [Change Guard](change-guard.md), checked as a whole for a
+lockout, and **Review changes** beside **Move** and **Set comment** shows the RouterOS commands
+first. With [zones](#zones) on, the rules change from the Zones card instead.
+
 ## Quick firewall rules
 
 **Quick rules** on the Firewall tab adds the rules nearly every router needs, close to MikroTik's
@@ -557,11 +595,11 @@ own default configuration (#330). Pick a preset:
 
 | Preset | Adds |
 |---|---|
-| **Input basics** | Accept established, related and untracked; drop invalid; accept ping (ICMP, or ICMPv6 with traceroute and DHCPv6 prefix delegation for IPv6); accept to the loopback (IPv4, for CAPsMAN); then drop everything else not coming from the LAN |
-| **Management access** | An address list (`mtm-management` unless you name another) holding the manager's own address and any you add, an accept for WinBox, SSH, the API and WebFig from that list, and a drop for those ports from anywhere else. Only services that are enabled are covered, on their configured ports |
-| **Forward basics** | For the traffic passing through: accept established, related and untracked; drop invalid; drop new connections from the WAN that aren't port forwards (IPv6: drop everything not from the LAN). **FastTrack** is optional; with it, IPsec traffic is accepted first so it isn't FastTracked |
+| **Input Basics** | Accept established, related and untracked; drop invalid; accept ping (ICMP, or ICMPv6 with traceroute and DHCPv6 prefix delegation for IPv6); accept to the loopback (IPv4, for CAPsMAN); then drop everything else not coming from the LAN |
+| **Management Access** | An address list (`mtm-management` unless you name another) holding the manager's own address and any you add, an accept for WinBox, SSH, the API and WebFig from that list, and a drop for those ports from anywhere else. Only services that are enabled are covered, on their configured ports |
+| **Forward Basics** | For the traffic passing through: accept established, related and untracked; drop invalid; drop new connections from the WAN that aren't port forwards (IPv6: drop everything not from the LAN). **FastTrack** is optional; with it, IPsec traffic is accepted first so it isn't FastTracked |
 | **Masquerade** (IPv4) | NAT out of the WAN, for a WAN address that changes |
-| **Brute-force protection** | Bans an address that keeps opening new connections to SSH, WinBox, FTP, Telnet or a VPN server. See [Brute-force protection](#brute-force-protection) |
+| **Brute-Force Protection** | Bans an address that keeps opening new connections to SSH, WinBox, FTP, Telnet or a VPN server. See [Brute-force protection](#brute-force-protection) |
 
 You choose what the LAN and WAN are: an interface list (the form starts on `LAN` and `WAN` when the
 device has them, as defconf makes) or a single interface. Before anything is added, the dialog shows
@@ -629,7 +667,7 @@ button that opens Quick rules on Input basics.
 The preset bans on connections, so a user who reconnects a lot can be banned too. RouterOS does
 log every failed login, with the address it came from, such as
 `login failure for user admin from 203.0.113.9 via ssh`, and MikroTik Manager collects those lines.
-**Security → Ban after failed logins** bans from them, the way fail2ban does (#405):
+**Security & Access → Security → Ban after failed logins** bans from them, the way fail2ban does (#405):
 
 - **Failed logins … within (minutes):** that many failures from one address within that time
   (5 within 10 minutes unless changed) bans it. Failures are counted as they arrive, whatever
@@ -689,6 +727,13 @@ updated as the name's records change, so a service behind several changing addre
 matched. The manager keeps one list per name, called `mtm-zone-<name>`, holding a single entry
 commented `mtm zone host`, and removes it once no rule uses the name. If the router can't
 resolve a name, rules using it match nothing.
+
+Or switch the source or destination from **address** to **list** to match one of the router's
+address lists (from [@ronchan44](https://github.com/ronchan44)'s #600): a list you keep by hand,
+a [country list](geo-lists.md), or brute-force protection's `mtm-banned`. The box suggests the
+lists the router already has. The rule matches `src-address-list` or `dst-address-list`, and,
+since a list can hold both IPv4 and IPv6 addresses, goes in both tables when **Also IPv6** is
+on. The manager doesn't change the list itself.
 
 Tick **Log** on a custom rule to log the connections it accepts (from
 [@ronchan44](https://github.com/ronchan44)'s #369). The manager puts an `action=log` rule with
@@ -831,8 +876,13 @@ ordinary rules you can edit. Turning zones on again starts from the same matrix.
 
 The faceplate mirrors the physical front panel — copper staggered odd above even as the
 hardware is, SFP cages and QSFP breakout lanes grouped separately. Bridges and bonds aren't on
-the front panel, so they sit in a **Virtual** strip below it. A QSFP port that isn't broken out
-is drawn as one box.
+the front panel, so they sit in a **Virtual** strip below it. A QSFP cage is drawn as one port when
+it's empty or holds one 40G or 100G module; clicking it selects its first lane, which that
+module uses. Its lanes are drawn one by one, each with its own state, once a breakout cable
+links on any of them. Every lane is always listed in the port table below.
+
+A port that can supply PoE has a lightning bolt in its top corner: gray when it isn't powering
+anything, yellow when it is, with the watts it's drawing under it (#632).
 
 Some models have their layout built in, so the faceplate matches the panel without any setting:
 CRS354-48P-4S+2Q+, CRS510-8XS-2XQ, CRS317-1G-16S+, CRS328-24P-4S+, CCR2216-1G-12XS-2XQ and
@@ -851,21 +901,86 @@ bridge port (Bridge → Ports in WinBox), which is where many people put them (#
 port's comment here sets the interface comment. The column is hidden when no port has a
 comment.
 
+By default (**Fit to width**) the faceplate is laid out on one line like the front of the unit
+(#582): Ethernet in two rows when there are more than 12 ports (24 over 24 on a 48-port switch),
+then the SFP and QSFP cages, with a management port such as a CRS354's ether49 apart at the end
+under **MGMT**. The whole faceplate is scaled as one piece to fit the page, so the ports grow
+and shrink with the window instead of wrapping onto more lines; the header shows the size, such
+as **Fit to width (65%)**. It's never drawn larger than full size. Hover a port for its name when
+the numbers get small.
+
 Use **ports per row** in the faceplate header if the default does not suit your hardware;
 it's remembered for each device in your browser, and a device you haven't set yet uses the last
-choice you made. Next to it, **top row** says which ports are on top: `1 3 5` (most
-models) or `2 4 6`, for models whose front panel has the even ports on top (#277). It appears
+choice you made. Next to it, **top row** says which ports are on top: `2 4 6`, as on
+MikroTik's switches, with port 1 at the bottom left (#582), or `1 3 5` if you'd rather (#277). It appears
 when the Ethernet ports sit in two rows, and is remembered per model in your browser. A choice you make there overrides the model's built-in Ethernet layout.
 
 Selecting a port shows its throughput for the chosen range, in bytes per second (**B/s**) or bits
 per second (**bps**, as WinBox and link speeds show); your choice is remembered in this browser.
-Until you choose, it follows **Settings → Appearance → Traffic graphs**: bps with **Rate**, B/s
+Until you choose, it follows **Settings → Preferences → Appearance → Traffic graphs**: bps with **Rate**, B/s
 with **Volume**.
 Under it, **Errors & drops** shows how
 many receive and transmit errors, drops and transmit-queue drops the port had in that range, with
 a small chart of them when there were any, or "0 errors · 0 drops in this range" when there were
 none (#402). They're kept apart from the throughput so a few
 aren't flattened by gigabit traffic. Drops are counted from 1.1.0-beta.26 on.
+
+The **Port Info** card beside the graphs shows the port's name, its factory name if it was
+renamed, and its comment (or the bridge port's comment when the port has none), then the link
+(status, rate, duplex, auto-negotiation, flow control) and, for a port in a bridge, its **VLANs** (#582): access or trunk, the VLAN
+untagged traffic goes into (PVID, or the native VLAN on a trunk), and the VLANs it carries
+tagged, with their names. A long tagged list is shortened to ranges; hover it for the names. When
+the bridge has VLAN filtering off, it says so instead, as the port then passes every VLAN as it
+comes.
+
+### Port colors
+
+**Port colors**, above the faceplate, lights a strip under each port, like Etherlighting
+([#590](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/590)). It's set per device
+and starts **Off**.
+
+- **VLANs**: the strip is the port's native (untagged) VLAN, with a small tick under it for each
+  VLAN it carries tagged: up to four, then **+N**. An access port is a plain strip. A tagged-only
+  trunk has a dark strip with its ticks, and a port outside a VLAN-filtering bridge a dark strip
+  alone. A bond's members show the bond's VLANs. Each VLAN keeps its color on every device; VLAN 1
+  is grey. Hover a strip for its VLANs by name; the VLANs on the device are listed beside the
+  switch. Click a VLAN's color in that list to pick another: it changes for that VLAN on every
+  device. The **×** beside it puts back the color it started with. Like tags, VLAN colors are kept
+  in MikroTik Manager; nothing is sent to the router.
+- **Tags**: the strip is the port's tags' colors (below). A port with two or three tags gets a
+  piece for each; with more, the first two and a grey piece.
+- **Bridges** (#631): the strip is the color of the bridge the port is in, dark when it's in
+  none. A bond's members show the bond's bridge. A bridge's color comes from its name, so
+  `bridge` is the same color on every switch. The bridges are listed beside the switch. Click a
+  bridge's color in that list to pick another (#642): it changes for every bridge of that name, on
+  every device. The **×** beside it puts back the color it started with. Like VLAN colors, it's
+  kept in MikroTik Manager; nothing is sent to the router.
+- **802.1X** (#631): the ports an 802.1X server runs on are lit green. It's read from the device
+  when you choose it.
+
+### Several switches at once
+
+**Faceplates**, beside the device table on the Devices page, shows the devices the filters leave
+as their faceplates, one above the other (#631). Pick **SW** for every switch, or narrow it by
+site, tag or search. **Port colors** above them colors all of them the same way, without changing
+what each device's own Ports tab shows, and is remembered in your browser. The first 12 are drawn
+at once (each is read from its device), the rest with **Show the other N**. Click a device's
+name to open its Ports tab. Select and double-click ports to change them, as on each device's
+own faceplate. **All faceplates**, above the faceplate on a device's Ports tab, opens this view
+for every switch. Devices read over SNMP have no faceplate and are left out.
+
+### Port tags
+
+Tags are names with a color, such as `guest-isolated` or `cameras`, that you put on ports. They're
+kept in MikroTik Manager and shared by every device; nothing is sent to the router.
+
+Select one or more ports on the faceplate (shift-click for more) and click **Tags…**. Tick a tag to
+put it on them, untick it to take it off; a half-ticked tag is on some of them, and stays so unless
+you click it. Type a name and click **Add** for a new tag, picking its color from the dots first or
+leaving the next free one. The color square beside a tag changes its color, and the bin deletes the
+tag from every port on every device. Set **Port colors** to **Tags** to see them.
+
+A tag can also keep clients on its ports apart: see [Client isolation](client-isolation.md).
 
 ### A port's MTU
 
@@ -926,11 +1041,44 @@ frames shows as access, one that only admits tagged frames as a tagged-only trun
     out of itself. Every VLAN change runs through [Change Guard](change-guard.md), which
     predicts lockout before applying and lets the device restore itself if contact is lost.
 
+### Timed changes
+
+A port's VLAN change can change back by itself at a set time, from David's request in #580:
+an event port moved to another VLAN for a day, say. In the port editor, tick **Change back at
+a set time** under the VLAN settings and pick when. It's in your browser's time, and suggests
+this time tomorrow.
+
+After the change is applied, and once Change Guard has confirmed it, the manager adds a
+`/system script` and a one-time `/system scheduler` entry to the switch, both named
+`mtm-timed-<number>`. At that time the switch runs the script, which puts back only what the
+change touched: the port's PVID, frame admission and its membership of each bridge VLAN entry.
+Other ports in those entries, and anything else changed on the switch in the meantime, are left
+alone. A VLAN entry the change created is removed again once it's empty. Then the entry and the
+script remove themselves. The switch does all this by itself, so it happens even if the manager
+is down. The switch's own clock decides when, so the manager sets the entry by that clock: a
+switch whose clock is off still changes back at the right moment, and the editor says if its
+clock is more than two minutes off.
+
+**Operations → Timed Changes** lists them all. A device's **Ports** tab shows its own.
+You can change the time, cancel (the port keeps its current settings, and the entry is removed
+from the switch) or **Change back now**, which runs under Change Guard. Afterwards the manager
+reads the port and marks it:
+
+| Status | Meaning |
+| --- | --- |
+| Changed back | The port is as it was before the change |
+| Not back as it was | It ran, but something is different; the list says what |
+| Didn't run | The switch was off or restarting at that time. RouterOS doesn't run a one-time entry whose time has passed, so the entry is removed. Use **Change back now** |
+| Removed from switch | The entry disappeared before its time: removed by hand, or the configuration was reset |
+
+The last three also raise the **Timed change failed** alert (see [Alerting](alerting.md)). A
+switch the manager can't reach is checked again every few minutes.
+
 ### Bonds
 
 A bond's member ports don't take part in the bridge: the bond is the bridge port, so its PVID,
 VLANs, VLAN interfaces and addresses all go on the bond. The members keep only their link
-settings (speed, flow control, FEC). On the faceplate, each bond has its own colour: its member
+settings (speed, flow control, FEC). On the faceplate, each bond has its own color: its member
 ports are shaded in it, the bond tile and its tags in the port table use it, and the legend above
 the faceplate names each bond.
 
@@ -972,6 +1120,10 @@ target bridge is already hardware switched), and the Bridge column shows the ans
 networks apart on a switch, VLANs on one bridge keep hardware switching; on a router, a separate
 bridge for a guest or IoT network is common, and usually carries little traffic.
 
+The **Horizon** column shows each bridge port's horizon (#643), blank when it has none. Ports of a
+bridge that share a horizon don't forward to each other; [Client isolation](client-isolation.md)
+sets them.
+
 To delete a bridge, double-click it on the faceplate and choose **Delete bridge**. Only a bridge
 with no ports, addresses, VLAN interfaces or DHCP server can be deleted.
 
@@ -987,8 +1139,11 @@ switching to the CPU. On these chips VLANs belong in the switch chip's own table
 VLAN** in WinBox), with each port's VLAN mode, VLAN header and default VLAN.
 
 On such a device the **VLANs** tab shows a **Switch Chip VLANs** card with that table and the
-port settings (#278), and no longer suggests turning on bridge VLAN filtering or offers to add
-bridge VLANs. You can edit it there:
+port settings (#278), and no longer suggests turning on bridge VLAN filtering. Bridge VLANs can
+still be added or copied from another switch below it
+([#593](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/593)); on these chips
+they're switched by the CPU, which suits low traffic. You can edit the switch chip's table in the
+card:
 
 - **Add switch VLAN** adds an entry: a VLAN ID and its member ports. Include the CPU port
   (`switch1-cpu`) for a VLAN the router itself needs to reach, such as one with a VLAN interface
@@ -998,6 +1153,12 @@ bridge VLANs. You can edit it there:
   with a save button that appears once you change a value. Hover a mode or header to see what
   it does. `secure` with `always-strip` and a default VLAN is a typical access port;
   `add-if-missing` a typical trunk.
+
+The CRS1xx/2xx switches (CRS112, CRS125, CRS226 and others) have a switch chip of their own kind
+([#592](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/592)). Their entries
+name no switch, and their ports have no VLAN mode or header, so the card has the VLAN table
+alone. Tagging on those chips is set in the switch's egress VLAN tags and ingress VLAN
+translation, which MikroTik Manager doesn't edit yet: set them in WinBox (**Switch**).
 
 Every change runs through [Change Guard](change-guard.md) with auto-revert required. The
 lockout check can't model the switch chip, so it can't tell you in advance that a change is
@@ -1120,6 +1281,10 @@ The bridge's **Edit** form and its ports cover 802.1ad Q-in-Q, tag stacking and 
   marked **TS**.
 - On a bridge running MVRP, a table lists each port's **registered** and **declared** VLANs, read
   from the device when the tab opens.
+- Changing a port's VLANs on a bridge running MVRP (#637) sets only its PVID and frame types:
+  nothing is added to the bridge VLAN table, which is MVRP's to keep. RouterOS puts the port in
+  its PVID's VLAN by itself, and MVRP carries the VLANs over the links between switches. The port
+  is still taken off the VLANs it leaves.
 - **MVRP forbidden ports** are set per VLAN, on the **VLANs** tab: adding or editing a VLAN on a
   bridge running MVRP shows the field. A forbidden port never registers that VLAN from a
   neighbour and never declares it, so MVRP can't extend the VLAN over that link. It needs
@@ -1127,6 +1292,13 @@ The bridge's **Edit** form and its ports cover 802.1ad Q-in-Q, tag stacking and 
   VLAN has some.
 - A **VLAN interface** can declare its VLAN over MVRP too: tick **MVRP** on it in the VLAN
   Interfaces card (see [VLAN interfaces](#vlan-interfaces)).
+- The **VLANs** tab marks a VLAN RouterOS added by itself with a **Dynamic** label and what
+  added it, as RouterOS reports it: **MVRP** for one a neighbour registered, **PVID** for one
+  made for a port's PVID (#579). It goes away when nothing needs it any more. **+ dynamic** means
+  a configured VLAN that RouterOS also added ports to.
+- A port's **Access VLAN** and **Native VLAN** take a VLAN the switch doesn't have yet: pick
+  **Other VLAN ID…** and type it. With MVRP, a VLAN only reaches a switch once a port somewhere
+  uses it, so it may not be in the list. Saving adds it to the bridge.
 
 On the bridge or port the manager connects through, these run with auto-revert required.
 
@@ -1269,12 +1441,28 @@ table, named after it. Operators and admins can add, change and remove VRFs thro
 - Removing a VRF puts its interfaces back in `main`; its static routes stay in their table until
   you remove them.
 
-**Route leaks** lists the static routes that cross between VRFs: a route in one table whose
+**Route Leaks** lists the static routes that cross between VRFs: a route in one table whose
 gateway is in another. To add one, use **IPv4 Routes**: when the device has VRFs and the gateway
 is an address, **Gateway is in** chooses the table it resolves in. It defaults to the route's own
 VRF (RouterOS resolves a gateway in `main` unless told otherwise, so MikroTik Manager adds
 `@vrf` for you); choosing another VRF, or `main` for a route in a VRF, leaks the route, and the
 form shows the gateway it sends, such as `172.16.1.1@main`.
+
+### OSPF areas and ranges
+
+The **OSPF** sub-tab lists the router's instances, areas, area ranges, interface templates and
+neighbours. Areas and ranges can be added, edited and removed there (from
+[@ronchan44](https://github.com/ronchan44)'s #606), under [Change Guard](change-guard.md), with
+**Review changes** to see what would be sent first.
+
+- An **area** has a name, an area ID (`0.0.0.1`, or just `1`), its instance and a type: **Normal**,
+  **Stub** or **NSSA**. A stub or NSSA area can have a **Default cost** for the default route it is
+  given, and **No summaries** makes it totally stubby. The backbone, `0.0.0.0`, is always normal.
+- An **area range** is for an area border router: it sums up the area's networks inside a prefix
+  (`10.1.0.0/16`) into one route for the other areas. Untick **Advertise** to keep those networks
+  out of the other areas instead. Leave **Cost** empty for RouterOS to work it out.
+
+These are RouterOS 7's OSPF settings.
 
 ### Routing filters
 

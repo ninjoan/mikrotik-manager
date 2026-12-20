@@ -168,3 +168,17 @@ export function winboxAddress(address: string): string {
   const bare = stripIPv6Brackets(address);
   return isValidIPv6(bare) ? `[${bare}]` : bare;
 }
+
+/**
+ * An address cut to `max` characters in the middle, "fdd1:ae48:a4…:fe5c:1b2a",
+ * for a box it would run out of (#635): an IPv6 address's start names the
+ * network and its end the host, so both ends stay. Shorter ones as they are.
+ * None (a topology viewer isn't sent addresses, #645) is an empty string.
+ */
+export function shortAddress(address: string | null | undefined, max: number): string {
+  if (!address) return '';
+  if (address.length <= max) return address;
+  const keep = max - 1;
+  const head = Math.ceil(keep / 2);
+  return `${address.slice(0, head)}…${address.slice(address.length - (keep - head))}`;
+}

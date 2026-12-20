@@ -16,6 +16,19 @@ import { logSafe } from '../../utils/logSafe';
 import { previewContext } from '../../utils/previewContext';
 
 /**
+ * Thrown by a guarded change to refuse it with a status of its own, such as a
+ * 409 when what the route checked before Change Guard started has changed
+ * meanwhile, rather than as a 500. Throw it before writing to the device:
+ * Change Guard then finds the device as it was and disarms.
+ */
+export class GuardedRefusal extends Error {
+  constructor(readonly status: number, readonly body: Record<string, unknown> & { error: string }) {
+    super(body.error);
+    this.name = 'GuardedRefusal';
+  }
+}
+
+/**
  * Run a device mutation under the Change Guard safety net (see
  * services/changeGuard/ChangeGuard.ts): the device saves a restore point and arms
  * a self-restore before the change, and disarms it only once we prove the device
@@ -36,7 +49,28 @@ export async function withGuardedChange<T>(
     requireProtection?: boolean;
   },
   fn: (c: DeviceCollector) => Promise<T>,
-  afterConfirmed?: (c: DeviceCollector) => Promise<void>
+  afterConfirmed?: (c: DeviceCollector) => Promise<void>,
+  opts: {
+    /**
+     * Once the change stands (confirmed, or applied without protection), not
+     * in a preview: more to do on the device, whose fields join the response.
+     * A timed change's change back (#580) is armed here, so a change Change
+     * Guard puts back never leaves one behind.
+     */
+    afterApplied?: (c: DeviceCollector) => Promise<Record<string, unknown>>;
+    /**
+     * Change Guard is putting the change back (the device didn't answer
+     * afterwards, the revert was about to fire, or the change only partly
+     * applied), not in a preview: undo what the route recorded for it in the
+     * manager. `mayHaveFired`: the revert may or may not have run, so the
+     * change may still stand. Its fields join the response.
+     *
+     * Either hook failing is logged, and the response still says how the
+     * change stands, with `follow_up_failed: true` (afterApplied) or
+     * `undo_failed: true` (afterReverting) added.
+     */
+    afterReverting?: (info: { mayHaveFired: boolean }) => Promise<Record<string, unknown>>;
+  } = {},
 ): Promise<void> {
   const deviceRow = await queryOne<DeviceRow>(`SELECT * FROM devices WHERE id = $1`, [id]);
   if (!deviceRow) { res.status(404).json({ error: 'Device not found' }); return; }
@@ -73,7 +107,8 @@ export async function withGuardedChange<T>(
       const result = await fn(pc);
       res.json(typeof result === 'object' && result !== null ? result : { result });
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      if (err instanceof GuardedRefusal) res.status(err.status).json(err.body);
+      else res.status(500).json({ error: (err as Error).message });
     } finally {
       try { pc.disconnect(); } catch { /* ignore */ }
     }
@@ -132,6 +167,12 @@ export async function withGuardedChange<T>(
     if (outcome.confirmed && afterConfirmed) {
       await afterConfirmed(collector).catch(() => { /* best effort */ });
     }
+    // A hook that fails doesn't take the guard block with it: the device's
+    // change stands or is being put back either way, and the UI must hear which.
+    const { afterApplied, afterReverting } = opts;
+    const extra = outcome.autoReverting
+      ? (afterReverting ? await hook(meta.kind, UNDO, () => afterReverting({ mayHaveFired: !!outcome.revertMayHaveFired })) : {})
+      : (afterApplied && outcome.result !== undefined ? await hook(meta.kind, FOLLOW_UP, () => afterApplied(collector)) : {});
     // Where the time went, so a slow device can be diagnosed from the log (#258).
     const sec = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
     const parts = [
@@ -146,6 +187,7 @@ export async function withGuardedChange<T>(
       ...(typeof outcome.result === 'object' && outcome.result !== null
         ? outcome.result as Record<string, unknown>
         : { result: outcome.result }),
+      ...extra,
       // A change that severed the connection produces no result — the request never
       // got a reply. Say what is happening rather than returning a bare guard block.
       ...(outcome.result === undefined && outcome.autoReverting
@@ -163,9 +205,16 @@ export async function withGuardedChange<T>(
       },
     });
   } catch (err) {
+    if (err instanceof GuardedRefusal) {
+      res.status(err.status).json(err.body);
+      return;
+    }
     if (err instanceof PartialApplyRevertError) {
+      const { afterReverting } = opts;
+      const undone = afterReverting ? await hook(meta.kind, UNDO, () => afterReverting({ mayHaveFired: false })) : {};
       res.status(500).json({
         error: err.message,
+        ...(undone.undo_failed ? { undo_failed: true } : {}),
         guard: { protected: true, confirmed: false, auto_reverting: true, revert_may_fire_at: err.revertAt.toISOString() },
       });
       return;
@@ -177,6 +226,19 @@ export async function withGuardedChange<T>(
     res.status(500).json({ error: (err as Error).message });
   } finally {
     try { collector.disconnect(); } catch { /* device may be gone */ }
+  }
+}
+
+const UNDO = { what: 'undoing after a revert', flag: 'undo_failed' } as const;
+const FOLLOW_UP = { what: 'the follow-up after the change', flag: 'follow_up_failed' } as const;
+
+/** What a route's hook gave, or its failure flag (logged) when it failed. */
+async function hook(kind: string, step: typeof UNDO | typeof FOLLOW_UP, run: () => Promise<Record<string, unknown>>): Promise<Record<string, unknown>> {
+  try {
+    return await run();
+  } catch (e) {
+    console.warn(`[guard] ${logSafe(kind)}: ${step.what} failed: ${logSafe((e as Error)?.message ?? e)}`);
+    return { [step.flag]: true };
   }
 }
 

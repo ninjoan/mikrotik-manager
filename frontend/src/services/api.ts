@@ -19,6 +19,7 @@ import type {
   SystemConfig,
   IpAddress,
   PortVlanConfig,
+  TimedChange,
   PortMonitorData,
   ConfigSnapshotMeta,
   ConfigSnapshotFull,
@@ -194,6 +195,13 @@ export const authApi = {
   loginHints: () => api.get<{ default_credentials: boolean; password_login?: boolean }>('/auth/login-hints'),
   securityStatus: () =>
     api.get<{ warnings: string[] }>('/auth/security-status'),
+  // Displays (#581): a TV or wall screen signed in by pairing.
+  displayStart: () => api.post<{ code: string; secret: string; expiresIn: number }>('/auth/display/start'),
+  displayPoll: (secret: string) =>
+    api.post<{ status: 'pending' | 'approved'; token?: string; user?: import('../types').User }>('/auth/display/poll', { secret }),
+  displayApprove: (code: string, userId: number) =>
+    api.post<{ message: string; from?: string }>('/auth/display/approve', { code, userId }),
+  displayRenew: () => api.post<{ token: string }>('/auth/display/renew'),
   oidcStatus: () =>
     api.get<{ enabled: boolean; button_label: string }>('/auth/oidc/status'),
   /** Exchange the single-use SSO code for a session (outside review S4). */
@@ -291,6 +299,9 @@ export interface DiscoveredDevice {
   // UI can hide the row as a duplicate.
   duplicate_of_device_id: number | null;
   duplicate_of_device_name: string | null;
+  /** Already added over SNMP (#607): a SwOS switch, say, with no RouterOS API. */
+  snmp_device_id?: number | null;
+  snmp_device_name?: string | null;
 }
 
 export interface DuplicateSerialDeviceInfo {
@@ -557,6 +568,236 @@ export interface LteDwell {
   cells: LteDwellTotal[];
 }
 
+/** A port tag (#590): a name and a color, put on ports of any device. */
+export interface PortTag { id: number; name: string; color: string; ports: number }
+
+/** Client isolation by port tag (Security → Client Isolation, #590). */
+export interface IsolationTag {
+  id: number; name: string; color: string;
+  isolation_horizon: string | null; isolation_on: boolean;
+  devices: number; ports: number;
+}
+/** A VLAN whose access ports are isolated (#590), or are about to be. */
+export interface IsolationVlan {
+  vlan_id: number;
+  isolation_horizon: string | null; isolation_on: boolean;
+  devices: number; ports: number;
+}
+/** What's isolated: a port tag's ports, or a VLAN's access ports. */
+export type IsolationSubject = { tag: number } | { vlan: number };
+export interface IsolationPortView {
+  name: string; bridge?: string | null; horizon?: string | null; hw?: boolean; wanted?: string | null; change?: boolean;
+  /** Why it's left as it is on purpose, such as the device's way up. */
+  skip?: string;
+}
+export interface IsolationDeviceView { id: number; name: string; status: string; error?: string; ports: IsolationPortView[] }
+/**
+ * What an SNMP device is (#607). Only a gateway is a site's way out (the
+ * internet on the map, WAN, the client's path); every role is monitored.
+ */
+export type SnmpRole = 'gateway' | 'switch' | 'ap' | 'other';
+/** SNMP devices (Inventory → Devices, in their role's collection): any brand's device read over SNMP. */
+export interface GatewayInterfaceView {
+  index: string; name: string; alias: string | null; up: boolean; disabled: boolean; speedMbps: number | null;
+  inErrors: number | null; outErrors: number | null; rxBps: number | null; txBps: number | null;
+}
+export interface GatewayView {
+  id: number; name: string | null; address: string; enabled: boolean;
+  role: SnmpRole;
+  /** Every site it's a client IP source on: one gateway can serve several. */
+  sites: { id: number; name: string | null }[];
+  /** Its source in each of those sites (the one in `id` among them). */
+  source_ids: number[];
+  last_run_at: string | null; last_error: string | null; read_at: string | null;
+  status: {
+    system: { name: string | null; description: string | null; uptimeSec: number | null; location: string | null; contact: string | null };
+    interfaces: GatewayInterfaceView[]; cpuPct: number | null; memPct: number | null; memTotalKb: number | null; load: [number, number, number] | null;
+    /** Missing on a status read before 1.2.0-beta.37, until the next read. */
+    identity?: GatewayIdentityView;
+    temperatures?: { name: string; celsius: number }[];
+    fans?: { name: string; rpm: number }[];
+    /** An access point's radios and SSIDs, where its maker's MIB has them (UniFi so far). */
+    wireless?: SnmpWirelessView | null;
+  } | null;
+}
+export type WifiBand = '2.4 GHz' | '5 GHz' | '6 GHz';
+export interface SnmpWirelessView {
+  clients: number;
+  radios: {
+    name: string; band: WifiBand | null; channel: number | null; txPowerDbm: number | null; clients: number;
+    busyPct: number | null; ownPct: number | null; otherPct: number | null;
+  }[];
+  ssids: { ssid: string; clients: number; bands: { radio: string; band: WifiBand | null; clients: number; up: boolean }[] }[];
+  /** The clients themselves, where the maker's MIB lists them (Grandstream); UniFi gives only counts. */
+  clientList?: {
+    mac: string; ip: string | null; ssid: string; band: WifiBand | null; signalDbm: number | null; connectedSec: number | null;
+    hostname: string | null; os: string | null; txRateMbps: number | null; rxRateMbps: number | null;
+  }[];
+}
+/** Who made it: from sysObjectID and sysDescr, and ENTITY-MIB where the agent has it. */
+export interface GatewayIdentityView {
+  vendor: string | null; product: string | null; model: string | null; serial: string | null; firmware: string | null;
+  objectId: string | null; enterprise: number | null;
+}
+// ─── Floor plans (Sites → a site → Floor Plans) ──────────────────────────────
+
+export type FloorPinKind = 'device' | 'gateway' | 'node' | 'external' | 'label';
+export interface FloorPlanFloor {
+  id: number; name: string; position: number; kind: 'image' | 'satellite';
+  /** The uploaded plan; null until one is uploaded (or on a satellite floor). */
+  image: { width: number; height: number; version: string } | null;
+  center: { lat: number; lng: number } | null;
+  zoom: number | null;
+}
+export interface FloorPlanPin {
+  id: number; floor_id: number; kind: FloorPinKind;
+  /** Device or node id, gateway address or neighbour id; null for a label. */
+  ref: number | string | null;
+  name: string;
+  /** Managed devices and gateways; null for the rest. */
+  status: 'online' | 'offline' | 'unknown' | null;
+  detail: string | null;
+  /** An SNMP device's role (#607), for its icon. */
+  role?: SnmpRole;
+  /** A fraction of the plan's width and height, or longitude and latitude. */
+  x: number; y: number;
+}
+export interface SatelliteTilesView { url: string; attribution: string; maxNativeZoom: number; maxZoom: number; provider: string }
+export interface FloorPlansView {
+  site: { id: number; name: string; location: { lat: number; lng: number } | null; map_zoom: number | null } | null;
+  can_write: boolean;
+  satellite: SatelliteTilesView | null;
+  maps_enabled: boolean;
+  floors: FloorPlanFloor[];
+  pins: FloorPlanPin[];
+  available?: {
+    devices: { id: number; name: string; detail: string; status: string; floor_id: number | null }[];
+    gateways: { address: string; name: string; role?: SnmpRole; floor_id: number | null }[];
+    nodes: { id: number; name: string; kind: string; floor_id: number | null }[];
+    externals_placed: Record<string, number>;
+  };
+}
+export interface SatelliteSetting { provider: 'none' | 'mapbox' | 'maptiler'; key?: string }
+
+export const floorPlansApi = {
+  get: (siteId: number) => api.get<FloorPlansView>('/floor-plans', { params: { site_id: siteId } }),
+  create: (siteId: number, name: string, kind: 'image' | 'satellite') =>
+    api.post<{ id: number }>('/floor-plans', { site_id: siteId, name, kind }),
+  update: (id: number, data: { name?: string; center?: { lat: number; lng: number }; zoom?: number }) =>
+    api.patch(`/floor-plans/${id}`, data),
+  reorder: (siteId: number, ids: number[]) => api.put('/floor-plans/order', { site_id: siteId, ids }),
+  remove: (id: number) => api.delete(`/floor-plans/${id}`),
+  /** The plan as the request body: PNG or JPEG, up to 20 MB. */
+  uploadImage: (id: number, file: Blob) =>
+    api.put<{ width: number; height: number }>(`/floor-plans/${id}/image`, file, { headers: { 'Content-Type': file.type || 'application/octet-stream' }, timeout: 120_000 }),
+  image: (id: number, version: string) =>
+    api.get<Blob>(`/floor-plans/${id}/image`, { params: { v: version }, responseType: 'blob', timeout: 120_000 }),
+  place: (floorId: number, pin: { kind: FloorPinKind; ref?: number | string | null; name?: string; x: number; y: number }) =>
+    api.post<{ id: number }>(`/floor-plans/${floorId}/pins`, pin),
+  movePin: (pinId: number, data: { x?: number; y?: number; floor_id?: number; name?: string }) =>
+    api.patch(`/floor-plans/pins/${pinId}`, data),
+  removePin: (pinId: number) => api.delete(`/floor-plans/pins/${pinId}`),
+};
+
+export const gatewaysApi = {
+  list: () => api.get<GatewayView[]>('/gateways'),
+  history: (id: number, range: string, iface?: string) =>
+    api.get<{ traffic: { time: string; rx: number; tx: number }[]; health: { time: string; cpu: number | null; mem: number | null; clients?: number | null }[] }>(
+      `/gateways/${id}/history`, { params: { range, ...(iface ? { iface } : {}) } }),
+  /**
+   * A full SNMP walk with addresses and names masked, as a text file. Up to two
+   * minutes, so it's followed in the background past a proxy's patience (#607).
+   */
+  walk: (id: number) => runDeviceTask<{ filename: string; content: string }>(`/gateways/${id}/walk`),
+};
+
+/** Country and AS address lists (Security → Country & AS Lists, #594). */
+export interface GeoList { id: number; name: string; kind: 'country' | 'asn'; codes: string[]; family: 'ipv4' | 'ipv6' | 'both'; notes: string | null; deleting: boolean }
+export interface GeoListDevice {
+  list_id: number; device_id: number; device_name: string; device_status: string;
+  state: 'pending' | 'running' | 'done' | 'failed' | 'removing';
+  entries: number | null; added: number | null; removed: number | null; progress: number | null; total: number | null;
+  error: string | null; started_at: string | null; synced_at: string | null;
+}
+export interface GeoListInput { name: string; kind: 'country' | 'asn'; codes: string[]; family: 'ipv4' | 'ipv6' | 'both'; device_ids: number[]; notes?: string }
+export const geoListsApi = {
+  list: () => api.get<{ lists: GeoList[]; devices: GeoListDevice[]; asn: { loaded: boolean; builtAt: string | null } }>('/geo-lists'),
+  countries: () => api.get<{ loaded: boolean; countries: { code: string; ranges: number }[] }>('/geo-lists/countries'),
+  asn: (q: string) => api.get<{ networks: { asn: number; org: string; country: string }[] }>('/geo-lists/asn', { params: { q } }),
+  preview: (kind: string, codes: string[], family: string) =>
+    api.get<{ v4: number; v6: number; sample: string[]; max: number }>('/geo-lists/preview', { params: { kind, codes: codes.join(','), family } }),
+  create: (body: GeoListInput) => api.post<{ id: number }>('/geo-lists', body),
+  update: (id: number, body: GeoListInput) => api.put(`/geo-lists/${id}`, body),
+  sync: (id: number, deviceId?: number) => api.post(`/geo-lists/${id}/sync`, deviceId != null ? { device_id: deviceId } : {}),
+  remove: (id: number) => api.delete(`/geo-lists/${id}`),
+};
+
+export const clientIsolationApi = {
+  list: () => api.get<{ tags: IsolationTag[]; vlans: IsolationVlan[] }>('/client-isolation'),
+  save: (tagId: number, body: { on: boolean; horizon: string }) => api.put<IsolationTag>(`/client-isolation/tags/${tagId}`, body),
+  saveVlan: (vlan: number, body: { on: boolean; horizon: string }) => api.put<IsolationVlan>(`/client-isolation/vlans/${vlan}`, body),
+  removeVlan: (vlan: number) => api.delete(`/client-isolation/vlans/${vlan}`),
+  plan: (subject: IsolationSubject) => api.get<{ devices: IsolationDeviceView[] }>('/client-isolation/plan', { params: subject, timeout: 120_000 }),
+  apply: (deviceId: number, subject: IsolationSubject, confirmLockout = false) =>
+    api.post<{ message: string; ports: string[] }>('/client-isolation/apply',
+      confirmLockout ? { confirm_lockout: true } : {}, { params: { deviceId, ...subject }, ...GUARDED }),
+};
+
+/** IPAM (Inventory → IPAM): subnets, addresses and reservations. IPv4. */
+export type IpamSource = 'router' | 'snmp' | 'manual';
+export interface IpamSubnet {
+  key: string; site_id: number | null; site_name: string | null; cidr: string;
+  name: string | null; vlan_id: number | null; gateway: string | null; notes: string | null;
+  stored_id: number | null; manual: boolean; hidden: boolean; public: boolean;
+  /** 6: an IPv6 subnet, where counts.used is the addresses in use and nothing is counted free. */
+  family?: 4 | 6;
+  sources: { source: IpamSource; via: string | null; iface: string | null }[];
+  pools: { device_id: number; device_name: string; name: string; ranges: string; size: number | null; used: number | null }[];
+  counts: { usable: number; used: number; free: number; clients: number; devices: number; reservations: number; pool: number };
+  overlaps: string[];
+}
+export interface IpamReservation {
+  id: number; site_id: number | null; address: string; mac: string | null; name: string | null; note: string | null;
+  source: 'mtm' | 'dhcp'; device_id: number | null; device_name: string | null; dhcp_server: string | null;
+  on_router: boolean | null; router_mac: string | null; router_name: string | null; seen_at: string | null;
+}
+export interface IpamAddress {
+  ip: string; kind: ('gateway' | 'device' | 'client' | 'reserved')[]; name: string | null; macs: string[];
+  last_seen: string | null; device_name: string | null; reservation: IpamReservation | null; in_pool: boolean;
+}
+export const ipamApi = {
+  subnets: () => api.get<{ subnets: IpamSubnet[]; unassigned: { siteId: number | null; site_name: string | null; cidr: string; count: number }[]; problems: { kind: string; text: string; cidr?: string; site_id?: number | null }[] }>('/ipam/subnets'),
+  subnet: (siteId: number | null, cidr: string) => api.get<{ subnet: IpamSubnet; addresses: IpamAddress[]; free: { usable: number; used: number; free: number; freeRanges: string[]; nextFree: string | null }; problems: string[]; first: string; last: string }>(
+    '/ipam/subnet', { params: { cidr, ...(siteId != null ? { site: siteId } : {}) } }),
+  saveSubnet: (data: { site_id: number | null; cidr: string; name?: string | null; vlan_id?: number | null; gateway?: string | null; notes?: string | null; hidden?: boolean }) => api.post<{ id: number }>('/ipam/subnets', data),
+  updateSubnet: (id: number, data: { name?: string | null; vlan_id?: number | null; gateway?: string | null; notes?: string | null; hidden?: boolean }) => api.put(`/ipam/subnets/${id}`, data),
+  deleteSubnet: (id: number) => api.delete(`/ipam/subnets/${id}`),
+  addReservation: (data: { site_id: number | null; address: string; mac?: string | null; name?: string | null; note?: string | null }) => api.post<{ id: number }>('/ipam/reservations', data),
+  updateReservation: (id: number, data: { mac?: string | null; name?: string | null; note?: string | null; accept_router?: boolean }) => api.put(`/ipam/reservations/${id}`, data),
+  deleteReservation: (id: number) => api.delete(`/ipam/reservations/${id}`),
+};
+
+export const portTagsApi = {
+  list: () => api.get<{ tags: PortTag[]; palette: string[] }>('/port-tags'),
+  create: (data: { name: string; color?: string }) => api.post<PortTag>('/port-tags', data),
+  update: (id: number, data: { name?: string; color?: string }) => api.put<PortTag>(`/port-tags/${id}`, data),
+  remove: (id: number) => api.delete(`/port-tags/${id}`),
+};
+
+/** Colors picked for VLAN IDs (#590), shared by every device's faceplate. */
+export const vlanColorsApi = {
+  list: () => api.get<{ colors: Record<string, string> }>('/vlan-colors'),
+  set: (vlan: number, color: string) => api.put<{ vlan_id: number; color: string }>(`/vlan-colors/${vlan}`, { color }),
+  reset: (vlan: number) => api.delete(`/vlan-colors/${vlan}`),
+};
+
+/** Colors picked for bridge names (#642), shared by every device's faceplate. */
+export const bridgeColorsApi = {
+  list: () => api.get<{ colors: Record<string, string> }>('/bridge-colors'),
+  set: (name: string, color: string) => api.put<{ name: string; color: string }>('/bridge-colors', { name, color }),
+  reset: (name: string) => api.delete('/bridge-colors', { params: { name } }),
+};
+
 export const lteApi = {
   state: (deviceId: number) =>
     api.get<{ interfaces: LteInterface[] }>(`/devices/${deviceId}/lte`),
@@ -802,6 +1043,17 @@ export const commandTemplatesApi = {
       { params: { deviceId, sections: sections.join(',') } }),
 };
 
+/** Timed changes (#580): port changes the switch puts back by itself. */
+export const timedChangesApi = {
+  list: (params: { deviceId?: number; status?: 'open' | 'all' } = {}) =>
+    api.get<TimedChange[]>('/timed-changes', { params }),
+  move: (id: number, revert_at: string) =>
+    api.patch<{ message: string; note: string | null }>(`/timed-changes/${id}`, { revert_at }),
+  cancel: (id: number) => api.post<{ message: string }>(`/timed-changes/${id}/cancel`),
+  changeBack: (id: number, confirmLockout = false) =>
+    api.post<{ ok: boolean; message: string }>(`/timed-changes/${id}/change-back`, confirmLockout ? { confirm_lockout: true } : {}, GUARDED),
+};
+
 export const commandsApi = {
   preview: (command: string, device_ids: number[], wave_size: number) =>
     api.post<{
@@ -828,12 +1080,13 @@ export const commandsApi = {
 };
 
 /** Overridable settings (#261): the overrides set here, and what's in force with where it comes from. */
+export type PollValue = number | boolean | string;
 export interface PollSettings {
-  overrides: Record<string, number | boolean>;
-  site?: { id: number | null; name: string | null; overrides: Record<string, number | boolean> };
-  effective: Record<string, { value: number | boolean; source: 'device' | 'site' | 'global' }>;
+  overrides: Record<string, PollValue>;
+  site?: { id: number | null; name: string | null; overrides: Record<string, PollValue> };
+  effective: Record<string, { value: PollValue; source: 'device' | 'site' | 'global' }>;
   /** Device settings only: each value without this device's own override (#261). */
-  inherited?: Record<string, { value: number | boolean; source: 'device' | 'site' | 'global' }>;
+  inherited?: Record<string, { value: PollValue; source: 'device' | 'site' | 'global' }>;
 }
 
 /** IPv4 or IPv6 firewall (#312). */
@@ -885,7 +1138,7 @@ export const supportFilesApi = {
 export const devicesApi = {
   /** Settings this device overrides (#261); null in a PUT clears one. */
   getPollSettings: (id: number) => api.get<PollSettings>(`/devices/${id}/poll-settings`),
-  setPollSettings: (id: number, data: Record<string, number | boolean | null>) => api.put<PollSettings>(`/devices/${id}/poll-settings`, data),
+  setPollSettings: (id: number, data: Record<string, PollValue | null>) => api.put<PollSettings>(`/devices/${id}/poll-settings`, data),
   /**
    * Change the login the manager uses for several devices (#259). Each is
    * logged in to with the new login first, and only updated if that works.
@@ -900,6 +1153,8 @@ export const devicesApi = {
     api.post<{ results: { id: number; name: string; ok: boolean; error?: string; notes?: string[] }[]; changed: number; failed: number }>(
       '/devices/password', data, { timeout: 300_000 }),
   list: () => api.get<Device[]>('/devices'),
+  /** Every site's devices the account can see, whichever site is chosen: for what joins two sites (#605). */
+  listAllSites: () => api.get<Device[]>('/devices', { headers: { 'X-Site-Id': 'all' } }),
   discovered: () => api.get<DiscoveredDevice[]>('/devices/discovered'),
   get: (id: number) => api.get<Device>(`/devices/${id}`),
   bulkAddEnqueue: (items: BulkAddDeviceItem[]) =>
@@ -948,6 +1203,9 @@ export const devicesApi = {
   // The firewall calls take an optional family: 'ipv6' works on /ipv6/firewall (#312).
   getFirewall: (id: number, family?: FirewallFamily) =>
     api.get<Record<string, string>[]>(`/devices/${id}/firewall`, famParams(family)),
+  /** Interface and interface-list names for the rule editors' pickers (#600). */
+  getFirewallInterfaces: (id: number) =>
+    api.get<{ interfaces: string[]; interface_lists: string[] }>(`/devices/${id}/firewall/interfaces`),
   addFirewallRule: (id: number, data: Record<string, unknown>, family?: FirewallFamily) =>
     api.post<Record<string, string>[]>(`/devices/${id}/firewall`, data, famParams(family)),
   // Quick rules (#330): the plan for a preset (changes nothing), and applying it.
@@ -983,7 +1241,8 @@ export const devicesApi = {
     api.delete(`/devices/${id}/ip-addresses/${encodeURIComponent(addrId)}`,
       confirmLockout ? { data: { confirm_lockout: true } } : undefined),
   checkUpdate: (id: number) =>
-    api.post<Record<string, string>>(`/devices/${id}/check-update`),
+    // The router may take a while to hear back from MikroTik, and the result is read once it's in (#586).
+    api.post<Record<string, string>>(`/devices/${id}/check-update`, undefined, { timeout: 120_000 }),
   checkRouterboard: (id: number) =>
     api.post<{ currentFirmware: string; upgradeFirmware: string; upgradeAvailable: boolean }>(`/devices/${id}/check-routerboard`),
   installRouterboard: (id: number) =>
@@ -1089,6 +1348,17 @@ export const devicesApi = {
   // Firewall: reorder + counters (order is decisive in RouterOS)
   moveFirewallRule: (id: number, ruleId: string, destination?: string, confirmLockout = false, family?: FirewallFamily) =>
     api.post(`/devices/${id}/firewall/move`, { id: ruleId, destination, ...(confirmLockout ? { confirm_lockout: true } : {}) }, famParams(family)),
+  /** Port tags on this device's ports and what its faceplate colors ports by (#590); kept in the manager only. */
+  getPortTags: (id: number) => api.get<{ mode: 'off' | 'tags' | 'vlans' | 'bridges' | 'dot1x'; ports: Record<string, number[]> }>(`/devices/${id}/port-tags`),
+  setPortTags: (id: number, body: { ports: string[]; add?: number[]; remove?: number[] }) =>
+    api.put<{ message: string }>(`/devices/${id}/port-tags`, body),
+  setPortColors: (id: number, mode: 'off' | 'tags' | 'vlans' | 'bridges' | 'dot1x') => api.put<{ mode: string }>(`/devices/${id}/port-colors`, { mode }),
+  /** Several filter rules at once (#591): enable, disable, delete, move or comment them. */
+  bulkFirewallRules: (id: number, body: {
+    ids: string[]; action: 'enable' | 'disable' | 'delete' | 'move' | 'comment';
+    position?: 'top' | 'bottom' | 'before'; destination?: string; comment?: string; confirm_lockout?: boolean;
+  }, family?: FirewallFamily) =>
+    api.post<{ message: string; changed: number }>(`/devices/${id}/firewall/bulk`, body, { ...GUARDED, ...famParams(family) }),
   /** Count "outages this week" from now on (#85); history is kept. */
   resetOutages: (id: number) => api.post<{ message: string; outages_reset_at: string }>(`/devices/${id}/outages/reset`),
   /** Tag every rule that logs without a tag, filter and NAT (#369). */
@@ -1121,7 +1391,7 @@ export const devicesApi = {
     api.delete<{ message: string }>(`/devices/${id}/routing/ipv6/${encodeURIComponent(routeId)}`,
       confirmLockout ? { data: { confirm_lockout: true } } : undefined),
   /** Switch chip VLAN edits (#278); each requires Change Guard's auto-revert. */
-  addSwitchVlan: (id: number, data: { switch: string; vlan_id: number; ports: string[]; disabled?: boolean }) =>
+  addSwitchVlan: (id: number, data: { switch?: string; vlan_id: number; ports: string[]; disabled?: boolean }) =>
     api.post(`/devices/${id}/switch-vlans`, data, { timeout: 120_000 }),
   updateSwitchVlan: (id: number, entryId: string, data: { vlan_id?: number; ports?: string[]; disabled?: boolean }) =>
     api.put(`/devices/${id}/switch-vlans/${encodeURIComponent(entryId)}`, data, { timeout: 120_000 }),
@@ -1224,6 +1494,8 @@ export interface CredentialPreset {
   allow_operator_use: boolean;
   has_api_password: boolean;
   has_ssh_password: boolean;
+  /** Its SSH key's fingerprint (#562); null when it has none. */
+  ssh_key_fingerprint?: string | null;
   /** The site it belongs to; null = fleet-wide (#228). */
   site_id?: number | null;
   site_name?: string | null;
@@ -1245,6 +1517,10 @@ export interface CredentialPresetInput {
   clear_ssh_password?: boolean;
   allow_operator_use?: boolean;
   site_id?: number | null;
+  /** An SSH key (#562): set one, with its passphrase, or remove the saved one. */
+  ssh_private_key?: string;
+  ssh_key_passphrase?: string;
+  clear_ssh_key?: boolean;
 }
 
 export const credentialPresetsApi = {
@@ -1279,6 +1555,10 @@ export interface JumpHost {
   host_key_mismatch_at: string | null;
   notes: string | null;
   device_count: number;
+  /** The managed router it is (#567): devices behind it go up to it for alerts. */
+  device_id: number | null;
+  /** That router's name; null when this account can't see its site. */
+  device_name: string | null;
   /** Its shared connection: open, not needed right now, failing, or refusing to forward (with why). */
   status: 'connected' | 'idle' | 'failing' | 'not_forwarding';
   status_error: string | null;
@@ -1299,6 +1579,8 @@ export interface JumpHostInput {
   credential_preset_id?: number | null;
   host_key_fingerprint?: string;
   notes?: string | null;
+  /** The managed router it is; null for none. Left out, an edit keeps it. */
+  device_id?: number | null;
 }
 
 export const jumpHostsApi = {
@@ -1345,6 +1627,12 @@ export interface ClientPathHop {
   port: string | null;
   /** Spanning tree named this step, or neighbour discovery's ranking chose it. */
   how: 'stp' | 'discovery';
+  /** The site's SNMP gateway, or the internet past it. */
+  kind?: 'gateway' | 'internet';
+  /** The internet step: the gateway's WAN interfaces with a public address. */
+  wan?: import('../types').GatewayWan[];
+  /** The gateway step: its last SNMP read worked. */
+  ok?: boolean;
 }
 
 export interface PresencePoint { time: string; online: number; }
@@ -1427,7 +1715,7 @@ export const clientsApi = {
     /** 'show' includes managed devices' own MACs and VRRP MACs (#363). */
     infra?: 'show';
   }) =>
-    api.get<{ clients: Client[]; total: number; vlans?: number[]; network_device_macs?: number }>('/clients', { params }),
+    api.get<{ clients: Client[]; total: number; vlans?: number[]; network_device_macs?: number; unifi_only?: number }>('/clients', { params }),
   get: (mac: string) => api.get<ClientDetail>(`/clients/${encodeURIComponent(mac)}`),
   getRoaming: (mac: string, range = '24h') =>
     api.get<RoamingHistory>(`/clients/${encodeURIComponent(mac)}/roaming`, { params: { range } }),
@@ -1771,6 +2059,9 @@ export interface FirmwareDeviceRow {
 
 // ─── Local firmware mirror (#193) ─────────────────────────────────────────────
 export interface MirrorFile { package: string; architecture: string; filename: string; size_bytes: number }
+/** A package mirror's release channel (testing: Discussion #85). */
+export type MirrorChannel = 'stable' | 'long-term' | 'testing';
+
 export interface FirmwareMirror {
   id: number;
   server: { id: number; name: string; ip_address: string; ros_version: string | null } | null;
@@ -1785,7 +2076,7 @@ export interface FirmwareMirror {
   username: string;
   keep_versions: number;
   auto_sync: boolean;
-  channel: 'stable' | 'long-term';
+  channel: MirrorChannel;
   status: 'new' | 'deployed' | 'syncing' | 'ready' | 'error';
   last_error: string | null;
   last_sync_at: string | null;
@@ -1839,6 +2130,8 @@ export interface FirmwareRollout {
   /** Command template run after each upgrade (#163), copied in at creation. */
   post_command?: string | null; post_template_name?: string | null;
   device_count?: number; success_count?: number; failed_count?: number;
+  /** When Cancel was pressed (#586); the rollout is still running until the current device stops. */
+  cancel_requested_at?: string | null;
 }
 export interface FirmwareRolloutDevice {
   id: number; rollout_id: number; device_id: number; wave: number;
@@ -2015,6 +2308,9 @@ export const backupsApi = {
   restore: (id: number, opts?: { sections?: string[]; skip_existing?: boolean }) =>
     api.post<RestoreResult>(`/backups/${id}/restore`, opts, { timeout: LONG_DEVICE_OP_MS }),
   delete: (id: number) => api.delete(`/backups/${id}`),
+  /** Whether binary backups (#641) are saved with a password; admins only. */
+  binaryPassword: () => api.get<{ set: boolean }>('/backups/binary-password'),
+  setBinaryPassword: (password: string | null) => api.put<{ set: boolean }>('/backups/binary-password', { password }),
   bulkDeletePreview: (ids: number[]) =>
     api.get<{ backups: number; snapshots: number; devices: { name: string; count: number }[] }>(
       '/backups/bulk-delete/preview', { params: { ids: ids.join(',') } }
@@ -2058,7 +2354,8 @@ export const metricsApi = {
     api.get<DropRuleRow[]>(`/metrics/device/${deviceId}/drop-rules`, { params: { range } }),
   deviceInterfaces: (deviceId: number, range: string, ifaces?: string[]) =>
     api.get<{ interfaces: GraphInterface[]; available: string[]; sessions?: string[] }>(`/metrics/device/${deviceId}/interfaces`,
-      { params: { range, ...(ifaces && ifaces.length ? { ifaces: ifaces.join(',') } : {}) } }),
+      // A week or a month of a busy router's ports can take more than the usual 30 s (#603).
+      { params: { range, ...(ifaces && ifaces.length ? { ifaces: ifaces.join(',') } : {}) }, timeout: 120_000 }),
   /** Every device's CPU series in one request, for list sparklines (#302). */
   cpuHistory: (range = '1h') => api.get<{ devices: Record<string, number[]> }>('/metrics/resources/cpu-history', { params: { range } }),
   summary: () => api.get<MetricsSummary>('/metrics/summary'),
@@ -2093,6 +2390,11 @@ export const topologyApi = {
       devices: Device[];
       links: import('../types').TopologyLink[];
       externalNodes: import('../types').ExternalTopologyNode[];
+      /** The internet above each SNMP gateway on the map. From 1.2.0-beta.42. */
+      internet?: import('../types').TopologyInternet[];
+      snmp?: import('../types').TopologySnmpDevice[];
+      /** UniFi devices to the UniFi device each uplinks to, by node id (1.2). */
+      unifiLinks?: { source: string; target: string }[];
       /** What each bridge reports about the spanning tree (#131). */
       bridges: import('../utils/stpRoot').BridgeInfo[];
       /** Each device's upstream as resolved from spanning tree, server-side. */
@@ -2108,7 +2410,7 @@ export const topologyApi = {
       layout: {
         positions: Record<string, { x: number; y: number }>;
         anchors: Record<string, { sourceHandle: 't' | 'b' | 'l' | 'r' | null; targetHandle: 't' | 'b' | 'l' | 'r' | null }>;
-        /** A colour per link, #rrggbb (#260). */
+        /** A color per link, #rrggbb (#260). */
         colors?: Record<string, string>;
       };
       /** What neighbours discovery found really are, set by hand (#260). */
@@ -2207,6 +2509,8 @@ export type ZoneAction = 'deny' | 'allow' | 'services';
 /** `icmp` is a type or type:code for ICMP; `number` an IP protocol number for "other" (#369). */
 export interface ZoneCustomService {
   protocol: 'tcp' | 'udp' | 'any' | 'icmp' | 'other'; ports: string; icmp?: string; number?: string; src?: string; dst?: string;
+  /** An address list on the router in place of an address (#600). */
+  srcList?: string; dstList?: string;
   /** Log the connections it accepts (#369). */
   log?: boolean;
 }
@@ -2281,11 +2585,32 @@ Object.assign(devicesApi, {
     api.post(`/devices/${id}/routing/ospf/area`, data),
   removeOspfArea: (id: number, itemId: string) =>
     api.delete(`/devices/${id}/routing/ospf/area/${encodeURIComponent(itemId)}`),
+  /** Edit an area, and its ranges (#606). */
+  setOspfArea: (id: number, itemId: string, data: Record<string, unknown>) =>
+    api.put(`/devices/${id}/routing/ospf/area/${encodeURIComponent(itemId)}`, data, GUARDED),
+  addOspfRange: (id: number, data: Record<string, unknown>) =>
+    api.post(`/devices/${id}/routing/ospf/area-range`, data, GUARDED),
+  setOspfRange: (id: number, itemId: string, data: Record<string, unknown>) =>
+    api.put(`/devices/${id}/routing/ospf/area-range/${encodeURIComponent(itemId)}`, data, GUARDED),
+  removeOspfRange: (id: number, itemId: string) =>
+    api.delete(`/devices/${id}/routing/ospf/area-range/${encodeURIComponent(itemId)}`, GUARDED),
   getBgp: (id: number) => api.get<Record<string, unknown>>(`/devices/${id}/routing/bgp`),
   addBgpConnection: (id: number, data: Record<string, unknown>) =>
     api.post(`/devices/${id}/routing/bgp/connection`, data),
   removeBgpConnection: (id: number, itemId: string) =>
     api.delete(`/devices/${id}/routing/bgp/connection/${encodeURIComponent(itemId)}`),
+  updateBgpConnection: (id: number, itemId: string, data: Record<string, unknown>) =>
+    api.put(`/devices/${id}/routing/bgp/connection/${encodeURIComponent(itemId)}`, data),
+  addBgpInstance: (id: number, data: Record<string, unknown>) => api.post(`/devices/${id}/routing/bgp/instance`, data),
+  updateBgpInstance: (id: number, itemId: string, data: Record<string, unknown>) =>
+    api.put(`/devices/${id}/routing/bgp/instance/${encodeURIComponent(itemId)}`, data),
+  removeBgpInstance: (id: number, itemId: string) => api.delete(`/devices/${id}/routing/bgp/instance/${encodeURIComponent(itemId)}`),
+  getBfd: (id: number) =>
+    api.get<{ configurations: Record<string, string>[]; sessions: Record<string, string>[]; ros6: boolean }>(`/devices/${id}/routing/bfd`),
+  addBfd: (id: number, data: Record<string, unknown>) => api.post(`/devices/${id}/routing/bfd`, data),
+  updateBfd: (id: number, itemId: string, data: Record<string, unknown>) =>
+    api.put(`/devices/${id}/routing/bfd/${encodeURIComponent(itemId)}`, data),
+  removeBfd: (id: number, itemId: string) => api.delete(`/devices/${id}/routing/bfd/${encodeURIComponent(itemId)}`),
   getRoutingTables: (id: number) =>
     api.get<Record<string, string>[]>(`/devices/${id}/routing/tables`),
   addRoutingTable: (id: number, data: { name: string; fib?: boolean }) =>
@@ -2355,6 +2680,10 @@ export interface AlertChannel {
   type: 'email' | 'slack' | 'discord' | 'telegram' | 'ntfy' | 'gotify';
   enabled: boolean;
   config: Record<string, unknown>;
+  /** The sites this channel is limited to; null is every alert (#589). */
+  site_ids: number[] | null;
+  /** The alert types this channel is limited to; null is every type (#589). */
+  event_types?: string[] | null;
   created_at: string;
   updated_at: string;
 }
@@ -2382,9 +2711,9 @@ export const alertsApi = {
   updateRule: (type: string, data: Partial<Pick<AlertRule, 'enabled' | 'threshold' | 'cooldown_min' | 'device_ids'>>) =>
     api.put<AlertRule>(`/alerts/rules/${encodeURIComponent(type)}`, data),
   getChannels: () => api.get<AlertChannel[]>('/alerts/channels'),
-  createChannel: (data: { name: string; type: AlertChannel['type']; enabled?: boolean; config?: Record<string, unknown> }) =>
+  createChannel: (data: { name: string; type: AlertChannel['type']; enabled?: boolean; config?: Record<string, unknown>; site_ids?: number[] | null; event_types?: string[] | null }) =>
     api.post<AlertChannel>('/alerts/channels', data),
-  updateChannel: (id: number, data: Partial<Pick<AlertChannel, 'name' | 'enabled' | 'config'>>) =>
+  updateChannel: (id: number, data: Partial<Pick<AlertChannel, 'name' | 'enabled' | 'config' | 'site_ids' | 'event_types'>>) =>
     api.put<AlertChannel>(`/alerts/channels/${id}`, data),
   deleteChannel: (id: number) => api.delete(`/alerts/channels/${id}`),
   testChannel: (id: number) => api.post<{ message: string }>(`/alerts/channels/${id}/test`),
@@ -2425,6 +2754,8 @@ export const settingsApi = {
   updateUser: (id: number, data: { role?: string; password?: string; site_roles?: Array<{ site_id: number; role: string }>; group_roles?: Array<{ group_id: number; role: string }> }) =>
     api.put(`/settings/users/${id}`, data),
   deleteUser: (id: number) => api.delete(`/settings/users/${id}`),
+  /** End every session the account has, displays included (#581). */
+  signOutUser: (id: number) => api.post<{ message: string }>(`/settings/users/${id}/sign-out`),
 };
 
 export interface CertInfo {
@@ -2569,6 +2900,8 @@ export interface CapsmanFlavorState {
   band: CapsmanBand;
   /** Both bands with a 5 GHz SSID of its own (#438), else null. */
   ssid5?: string | null;
+  /** wifi only: what its configuration has now (RouterOS defaults where unset). */
+  roaming?: CapsmanRoaming | null;
 }
 /** All radios, or one band's: 2.4 GHz or 5 GHz (#438). */
 export type CapsmanBand = 'both' | '2ghz' | '5ghz';
@@ -2588,6 +2921,16 @@ export interface CapsmanSetupRequest {
   band: CapsmanBand;
   /** Both bands only: a different SSID for 5 GHz radios (#438). */
   ssid5?: string;
+  /** wifi CAPsMAN only: roaming between its APs. */
+  roaming?: CapsmanRoaming;
+}
+/** Roaming that only a controller gives: 802.11r and 802.11k/v between its APs (wifi CAPsMAN). */
+export interface CapsmanRoaming {
+  fastRoaming: boolean;
+  steering: boolean;
+  /** dBm below which an AP suggests another to the client. */
+  transitionThreshold: number;
+  bandSteering: boolean;
 }
 
 export const wirelessApi = {
@@ -3082,7 +3425,7 @@ export interface TrafficDnsClients {
 export interface DnsSource {
   id: number;
   name: string;
-  kind: 'adguard' | 'pihole';
+  kind: 'adguard' | 'pihole' | 'technitium';
   site_id: number;
   site_name: string | null;
   url: string;
@@ -3097,7 +3440,7 @@ export interface DnsSource {
 }
 export interface DnsSourceInput {
   name: string;
-  kind: 'adguard' | 'pihole';
+  kind: 'adguard' | 'pihole' | 'technitium';
   site_id: number;
   url: string;
   username: string;
@@ -3160,8 +3503,18 @@ export interface MaintenanceWindow {
   recurring_cron: string | null;
   active: boolean;
   created_at: string;
+  /** Quick maintenance (D589): the site it covers, null for all sites. */
+  site_id?: number | null;
+  quick?: boolean;
+  created_by?: string | null;
+  site_name?: string | null;
 }
 export const maintenanceApi = {
+  /** The quick maintenance on now for the site in view (D589). */
+  quick: () => api.get<MaintenanceWindow[]>('/maintenance-windows/quick'),
+  /** Pause alerts for the site in view; minutes null = until turned off. */
+  startQuick: (minutes: 30 | 60 | 120 | null) => api.post<MaintenanceWindow>('/maintenance-windows/quick', { minutes }),
+  endQuick: (id: number) => api.delete(`/maintenance-windows/quick/${id}`),
   list: () => api.get<MaintenanceWindow[]>('/maintenance-windows'),
   create: (data: Omit<MaintenanceWindow, 'id' | 'created_at'>) =>
     api.post<MaintenanceWindow>('/maintenance-windows', data),
@@ -3221,25 +3574,112 @@ export interface SitePayload {
 /** RoMON settings: a fleet default, and per group or site (#311). Secrets are write-only. */
 export interface RomonSettingRow { scope: 'fleet' | 'group' | 'site'; id: number | null; name: string | null; enabled: boolean; has_secret: boolean }
 export interface ClientIpSource {
-  id: number; site_id: number; name: string | null; address: string; port: number; version: 'v2c' | 'v3';
+  id: number; site_id: number; name: string | null; role: SnmpRole; address: string; port: number; version: 'v2c' | 'v3';
   v3_user: string | null; v3_auth_protocol: string | null; v3_priv_protocol: string | null;
   has_community: boolean; has_auth_key: boolean; has_priv_key: boolean;
   enabled: boolean; last_run_at: string | null; last_found: number | null; last_filled: number | null; last_error: string | null;
+  /** The firewall's own API, read alongside SNMP (#595); null when none is set. */
+  api: FirewallApi | null;
 }
+export type FirewallKind = 'opnsense' | 'pfsense' | 'pfrest';
+export interface FirewallApi {
+  kind: FirewallKind; url: string; username: string | null; has_key: boolean; has_secret: boolean; tls_verify: boolean;
+  last_read_at: string | null; last_found: number | null; last_filled: number | null; last_error: string | null;
+}
+/** Setting it: a key or secret left out keeps the stored one while the address stays the same. */
+export interface FirewallApiInput { kind: FirewallKind | null; url?: string; username?: string; key?: string; secret?: string; tls_verify?: boolean }
 /** The form: a secret left out keeps the stored one, '' removes it. */
 export interface ClientIpSourceInput {
-  id?: number; site_id: number; name?: string; address: string; port?: number; version: 'v2c' | 'v3'; enabled?: boolean;
+  id?: number; site_id: number; name?: string; role?: SnmpRole; address: string; port?: number; version: 'v2c' | 'v3'; enabled?: boolean;
   community?: string; v3_user?: string; v3_auth_protocol?: string; v3_auth_key?: string; v3_priv_protocol?: string; v3_priv_key?: string;
 }
 export const clientIpSourcesApi = {
   list: () => api.get<ClientIpSource[]>('/client-ip-sources'),
   missing: () => api.get<{ site_id: number; missing: number; total: number; sources: number }[]>('/client-ip-sources/missing'),
   suggest: (siteId: number) => api.get<{ address: string; name: string | null }[]>('/client-ip-sources/suggest', { params: { site_id: siteId } }),
-  test: (body: ClientIpSourceInput) => api.post<{ found: number; would_fill: number }>('/client-ip-sources/test', body, { timeout: 120_000 }),
+  /** A gateway or switch: its ARP table, read once. Another role: what answered. */
+  test: (body: ClientIpSourceInput) => api.post<{ found?: number; would_fill?: number; identity?: { name: string | null; description: string | null } }>('/client-ip-sources/test', body, { timeout: 120_000 }),
   create: (body: ClientIpSourceInput) => api.post<ClientIpSource>('/client-ip-sources', body, { timeout: 120_000 }),
   update: (id: number, body: Partial<ClientIpSourceInput>) => api.put<ClientIpSource>(`/client-ip-sources/${id}`, body),
   remove: (id: number) => api.delete(`/client-ip-sources/${id}`),
   run: (id: number) => api.post<{ found: number; filled: number; error?: string }>(`/client-ip-sources/${id}/run`, {}, { timeout: 120_000 }),
+  /** The firewall's own API (#595): set (kind null removes it), and read once without saving. */
+  setApi: (id: number, body: FirewallApiInput) => api.put<ClientIpSource>(`/client-ip-sources/${id}/api`, body, { timeout: 120_000 }),
+  testApi: (id: number, body: FirewallApiInput) =>
+    api.post<{ arp: number; leases: number; clients: number; names: number; would_fill: number }>(`/client-ip-sources/${id}/api/test`, body, { timeout: 120_000 }),
+};
+
+// ─── UniFi consoles (1.2) ────────────────────────────────────────────────────
+
+export type UnifiRole = 'gateway' | 'switch' | 'ap' | 'other';
+export interface UnifiPort {
+  idx: number; up: boolean | null; speedMbps: number | null; maxSpeedMbps: number | null; connector: string | null;
+  poe: { enabled: boolean; standard: string | null; state: string | null } | null;
+}
+export interface UnifiRadio { ghz: number; channel: number | null; widthMhz: number | null; standard: string | null; txPower: string | null }
+export interface UnifiStats {
+  cpuPct: number | null; memPct: number | null; load1: number | null; uptimeSec: number | null;
+  uplinkRxBps: number | null; uplinkTxBps: number | null; radioRetries: { ghz: number; pct: number }[];
+}
+export interface UnifiDeviceView {
+  id: number; console_id: number; console_name: string; site_id: number; site_name: string | null;
+  unifi_id: string; mac: string | null; ip: string | null; name: string; model: string | null; role: UnifiRole;
+  state: string; online: boolean; quiet: boolean; firmware: string | null; firmware_updatable: boolean;
+  uplink_unifi_id: string | null; ports: UnifiPort[]; radios: UnifiRadio[]; lags: number[][]; stats: UnifiStats | null;
+  clients: number; seen_at: string; online_changed_at: string | null;
+  /** The same device read over SNMP (#607), when it's added that way too. */
+  snmp_source_id: number | null;
+}
+export interface UnifiFamilyMember { id: number; unifi_id: string; name: string; role: UnifiRole; online: boolean }
+export interface UnifiConnectedClient {
+  mac: string; ip: string | null; name: string | null; wired: boolean; connected_at: string | null;
+  /** The same client as MikroTik devices see it, when they do. */
+  client_id: number | null; custom_name?: string | null;
+  device_name?: string | null; device_id?: number | null;
+}
+export interface UnifiDeviceDetail extends UnifiDeviceView {
+  parent: UnifiFamilyMember | null;
+  children: UnifiFamilyMember[];
+  connected_clients: UnifiConnectedClient[];
+  /** MikroTik devices that hear it as a neighbour: where it plugs in. */
+  seen_by: { device_id: number; device_name: string; port: string | null }[];
+  can_act: boolean;
+}
+export interface UnifiSiteConfig {
+  networks: { id: string; name: string; vlanId: number | null; enabled: boolean; management: string | null; isDefault: boolean }[];
+  wifi: { id: string; name: string; enabled: boolean; security: string | null; networkId: string | null; bands: number[]; hidden: boolean }[];
+  wans: { id: string; name: string; type: string | null; enabled: boolean | null }[];
+  vpnServers: { id: string; name: string; type: string | null; enabled: boolean | null }[];
+  zones: { id: string; name: string; networkIds: string[]; system: boolean }[];
+  policies: { id: string; index: number | null; name: string; enabled: boolean; action: string | null; fromZoneId: string | null; toZoneId: string | null; logging: boolean; system: boolean }[];
+}
+export interface UnifiConsoleView {
+  id: number; site_id: number; site_name: string | null; name: string | null; url: string;
+  unifi_site_id: string; unifi_site_name: string | null; tls_verify: boolean; enabled: boolean;
+  app_version: string | null; last_read_at: string | null; last_error: string | null; config_read_at: string | null;
+  devices: number; online: number; clients: number; can_edit?: boolean;
+}
+/** One console's page: its site's configuration, devices and clients. */
+export interface UnifiConsoleDetail extends Omit<UnifiConsoleView, 'devices' | 'clients'> {
+  can_edit: boolean; can_read: boolean; config: UnifiSiteConfig | null;
+  devices: UnifiDeviceView[]; clients: UnifiConnectedClient[];
+}
+export interface UnifiConsoleInput { site_id?: number; name?: string; url?: string; key?: string; tls_verify?: boolean; enabled?: boolean; unifi_site_id?: string; id?: number }
+/** A client as a UniFi console sees it: the device it's on (1.2). */
+export interface UnifiSighting { device_id: number | null; device_name: string | null; role: UnifiRole | null; wired: boolean; ip: string | null }
+
+export const unifiApi = {
+  consoles: () => api.get<UnifiConsoleView[]>('/unifi/consoles'),
+  console: (id: number) => api.get<UnifiConsoleDetail>(`/unifi/consoles/${id}`),
+  test: (body: UnifiConsoleInput) => api.post<{ version: string | null; sites: { id: string; name: string }[] }>('/unifi/consoles/test', body, { timeout: 60_000 }),
+  create: (body: UnifiConsoleInput) => api.post<UnifiConsoleView & { read: { devices: number; clients: number; error?: string } }>('/unifi/consoles', body, { timeout: 120_000 }),
+  update: (id: number, body: UnifiConsoleInput) => api.put<UnifiConsoleView>(`/unifi/consoles/${id}`, body, { timeout: 60_000 }),
+  remove: (id: number) => api.delete(`/unifi/consoles/${id}`),
+  read: (id: number) => api.post<{ devices: number; clients: number; filled: number; error?: string }>(`/unifi/consoles/${id}/read`, {}, { timeout: 120_000 }),
+  devices: () => api.get<UnifiDeviceView[]>('/unifi/devices'),
+  device: (id: number) => api.get<UnifiDeviceDetail>(`/unifi/devices/${id}`),
+  restart: (id: number) => api.post<{ message: string }>(`/unifi/devices/${id}/restart`, {}),
+  powerCycle: (id: number, port: number) => api.post<{ message: string }>(`/unifi/devices/${id}/ports/${port}/power-cycle`, {}),
 };
 
 export const romonApi = {
@@ -3273,7 +3713,7 @@ export const sitesApi = {
     api.post<{ ok: boolean; moved: number }>(`/sites/${id}/devices`, { deviceIds }),
   /** Settings this site overrides (#261); null in a PUT clears one. */
   getPollSettings: (id: number) => api.get<PollSettings>(`/sites/${id}/poll-settings`),
-  setPollSettings: (id: number, data: Record<string, number | boolean | null>) => api.put<PollSettings>(`/sites/${id}/poll-settings`, data),
+  setPollSettings: (id: number, data: Record<string, PollValue | null>) => api.put<PollSettings>(`/sites/${id}/poll-settings`, data),
   assignDevices: (id: number, deviceIds: number[]) =>
     api.post<{ ok: boolean; moved: number }>(`/sites/${id}/devices`, { deviceIds }),
 };
@@ -3402,7 +3842,10 @@ export interface AdoptRequest {
   jumpHostId: number;
   /** How to address the device. Asked for, never inferred. */
   plan: AddressPlan;
+  /** Empty for a device that has none (#648), with newPassword then required. */
   password: string;
+  /** Set on the device before anything else (#648). */
+  newPassword?: string;
   username?: string;
   identity?: string;
   name?: string;
@@ -3421,7 +3864,7 @@ export const adoptionApi = {
   cleanup: () => api.post<{ removed: number }>('/adoption/cleanup'),
 };
 
-/** One internet-dependent feature, as listed in Dark Site Mode. */
+/** One internet-dependent feature, as listed in Local-Only Mode. */
 export interface DarkSiteFeature {
   key: string;
   label: string;
@@ -3776,6 +4219,241 @@ export interface IpsecTunnelView {
   config: Omit<IpsecTunnelRequest, 'psk' | 'id'>;
   ends: { end: IpsecEndKey; device_id: number | null; name: string; external: boolean; deleted: boolean; links: (IpsecLinkState | null)[] }[];
 }
+// Site-to-site WireGuard (#626)
+export type WgEndKey = 'a' | 'b';
+export type WgRouting = 'static' | 'ospf';
+export interface WgEndRequest { deviceId: number | null; name?: string; subnets: string[]; address: string; port: number }
+export interface WgTunnelRequest { id?: number; name: string; link: string; routing: WgRouting; a: WgEndRequest; b: WgEndRequest }
+export interface WgPlanView {
+  name: string; order: WgEndKey[]; warnings: string[];
+  ends: Partial<Record<WgEndKey, IpsecEndPlanView>>;
+}
+export interface WgTunnelView {
+  id: number; name: string; config: Omit<WgTunnelRequest, 'id'>; configured: Partial<Record<WgEndKey, boolean>>;
+  locked: boolean; auto_locked: boolean; lock_reason: string | null;
+  created_by: string | null; created_at: string; updated_at: string;
+  ends: { end: WgEndKey; device_id: number | null; name: string; deleted: boolean; state: 'up' | 'down' | null; last_handshake_sec: number | null }[];
+}
+export const wireguardTunnelsApi = {
+  list: () => api.get<WgTunnelView[]>('/wireguard-tunnels'),
+  /** Reads both routers; one with long routing tables can take a while. */
+  plan: (body: WgTunnelRequest) => api.post<WgPlanView>('/wireguard-tunnels/plan', body, { timeout: 290_000 }),
+  apply: (deviceId: number, body: WgTunnelRequest, confirmLockout = false) =>
+    api.post<{ id: number | null; message: string; warnings?: string[]; steps?: string[] }>('/wireguard-tunnels/apply',
+      { ...body, ...(confirmLockout ? { confirm_lockout: true } : {}) }, { params: { deviceId }, ...GUARDED }),
+  remove: (id: number, deviceId: number, confirmLockout = false) =>
+    api.post<{ message: string; removed: boolean }>(`/wireguard-tunnels/${id}/remove`,
+      confirmLockout ? { confirm_lockout: true } : {}, { params: { deviceId }, ...GUARDED }),
+  lock: (id: number, locked: boolean) => api.put<{ locked: boolean }>(`/wireguard-tunnels/${id}/lock`, { locked }),
+  forget: (id: number) => api.delete<{ message: string }>(`/wireguard-tunnels/${id}`),
+};
+
+// ─── Remote sites (#567) ─────────────────────────────────────────────────────
+// A router behind NAT dials a hub over WireGuard; the hub becomes its jump
+// host. The site's key pair is made in the browser: only its public key is
+// ever sent. See docs/api.md, "Remote sites".
+
+/** A remote site as GET /api/remote-sites lists it. */
+export interface RemoteSite {
+  id: number;
+  name: string;
+  hub_device_id: number;
+  hub_name: string;
+  wg_interface: string;
+  /** The site's tunnel address, with the subnet's prefix ("10.255.0.2/24"). */
+  tunnel_address: string;
+  /** The hub's tunnel address, with its prefix ("10.255.0.1/24"). */
+  hub_tunnel_address: string;
+  /** The endpoint given when it was made; null: the hub's own address. */
+  hub_endpoint: string | null;
+  public_key: string;
+  site_id: number | null;
+  jump_host_id: number | null;
+  /** Null until it is added, and when the account can't see the router's site. */
+  device_id: number | null;
+  device_name: string | null;
+  /** Whether its router was added as a device, even one the account can't see. */
+  has_device: boolean;
+  created_by: string | null;
+  created_at: string;
+}
+
+export interface RemoteSiteHubInterface {
+  name: string;
+  listen_port: number | null;
+  public_key: string | null;
+  running: boolean;
+  disabled: boolean;
+  /** The hub's addresses on it, IPv4 first; a site gets the next free one in the subnet of the first IPv4 one. */
+  addresses: string[];
+  peers: number;
+}
+
+/** A router that can be a hub (GET /api/remote-sites/hubs). */
+export interface RemoteSiteHub {
+  device_id: number;
+  name: string;
+  ip_address: string;
+  site_id: number | null;
+  interfaces: RemoteSiteHubInterface[];
+  /** /ip ssh forwarding-enabled as read; null when it couldn't be read. */
+  ssh_forwarding: string | null;
+  forwarding_on: boolean | null;
+  jump_host: { id: number; name: string } | null;
+  /** Why it can't be a hub; null when it can. */
+  problem: string | null;
+  fetched_at: string | null;
+  refreshing: boolean;
+  error: string | null;
+}
+
+export interface RemoteSiteCreateBody {
+  hub_device_id: number;
+  wg_interface: string;
+  name: string;
+  /** The site's public key. Its private key stays in the browser. */
+  public_key: string;
+  site_id?: number;
+  /** The host name or address sites dial; default the hub's address. */
+  endpoint?: string;
+  /** Which of the interface's addresses sites get theirs next to, when it has several. */
+  hub_address?: string;
+}
+
+/** What POST /api/remote-sites gives for the site script (buildRemoteSiteScript, with the private key added). */
+export interface RemoteSiteScriptValues {
+  tunnelAddress: string;
+  hubPublicKey: string;
+  hubEndpoint: string;
+  hubPort: number;
+  hubTunnelAddress: string;
+}
+
+/** The `guard` block of a write under Change Guard (ChangeGuardDialog's GuardResult). */
+export interface RemoteSiteGuard {
+  protected: boolean;
+  confirmed: boolean;
+  auto_reverting: boolean;
+  unprotected_reason: string | null;
+  revert_may_fire_at?: string | null;
+  revert_may_have_fired?: boolean;
+}
+
+export interface RemoteSiteCreateResponse {
+  message: string;
+  /** Null, as `script` is, when Change Guard put the hub back and the site wasn't kept. */
+  remote_site: Omit<RemoteSite, 'hub_name' | 'device_name'> | null;
+  script: RemoteSiteScriptValues | null;
+  warnings?: string[];
+  guard?: RemoteSiteGuard;
+  /** The hub's change stood, but the manager's step after it failed (HTTP 200): an error all the same. */
+  follow_up_failed?: boolean;
+  /** Change Guard is putting the hub back, and the manager couldn't undo its record. */
+  undo_failed?: boolean;
+}
+
+export interface RemoteSiteForwardingResponse {
+  message: string;
+  forwarding: string;
+  changed: boolean;
+  /** `created` is true only when this request made it. */
+  jump_host: { id: number; name: string; created: boolean } | null;
+  warnings: string[];
+  guard?: RemoteSiteGuard;
+  /** Forwarding stands, but finding, making or claiming the hub's jump host failed. */
+  follow_up_failed?: boolean;
+  /** Change Guard is putting the hub back, and the manager couldn't undo its part. */
+  undo_failed?: boolean;
+}
+
+export interface RemoteSiteStatus {
+  id: number;
+  state: 'waiting' | 'connected' | 'changed' | 'missing';
+  reason: string | null;
+  last_handshake_sec: number | null;
+  rx_bytes: number | null;
+  tx_bytes: number | null;
+  /** Where the site called from ("198.51.100.7:51820"). */
+  endpoint: string | null;
+  /** Null until it is added, and when the account can't see the router's site. */
+  device_id: number | null;
+  has_device: boolean;
+  ready_to_add: boolean;
+}
+
+/** One site in GET /api/remote-sites/status: its status as its hub's peers were last read, kept for 30 seconds. */
+export interface RemoteSiteStatusEntry {
+  id: number;
+  hub_device_id: number;
+  /** Null when the hub hasn't been read yet, or couldn't be (`error`). */
+  status: RemoteSiteStatus | null;
+  fetched_at: string | null;
+  refreshing: boolean;
+  error: string | null;
+}
+
+/** The login fields POST /api/devices takes (not its site or force_add). */
+export interface RemoteSiteAddBody {
+  name?: string;
+  device_type?: import('../types').DeviceType;
+  credential_preset_id?: number;
+  api_username?: string;
+  api_password?: string;
+  api_port?: number;
+  ssh_port?: number;
+  ssh_username?: string;
+  ssh_password?: string;
+}
+
+export type RemoteSiteAddResponse = Device & {
+  remote_site: Omit<RemoteSite, 'hub_name' | 'device_name'>;
+  warnings: string[];
+};
+
+export interface RemoteSiteRemoveResponse {
+  message: string;
+  /** `kept`/`unknown`: Change Guard put the hub back, so the site and its device stay. */
+  peer: 'removed' | 'missing' | 'kept' | 'unknown';
+  device_removed: boolean;
+  guard?: RemoteSiteGuard;
+  /** The peer is gone, but removing the site and its device in the manager failed. */
+  follow_up_failed?: boolean;
+  /** Change Guard is putting the hub back, and the manager couldn't undo its part. */
+  undo_failed?: boolean;
+}
+
+export const remoteSitesApi = {
+  list: () => api.get<RemoteSite[]>('/remote-sites'),
+  /** Read from the routers and kept for a minute; `refresh` reads them again. */
+  hubs: (refresh = false) => api.get<RemoteSiteHub[]>('/remote-sites/hubs', refresh ? { params: { refresh: '1' } } : undefined),
+  /**
+   * Add the site's peer on the hub, under Change Guard. Only the fields the
+   * contract names are sent, whatever the caller passes: never a private key.
+   */
+  create: (b: RemoteSiteCreateBody, confirmLockout = false) =>
+    api.post<RemoteSiteCreateResponse>('/remote-sites', {
+      hub_device_id: b.hub_device_id, wg_interface: b.wg_interface, name: b.name, public_key: b.public_key,
+      ...(b.site_id !== undefined ? { site_id: b.site_id } : {}),
+      ...(b.endpoint !== undefined ? { endpoint: b.endpoint } : {}),
+      ...(b.hub_address !== undefined ? { hub_address: b.hub_address } : {}),
+      ...(confirmLockout ? { confirm_lockout: true } : {}),
+    }, GUARDED),
+  /** Turn on /ip ssh forwarding on the hub and make sure it is a jump host. */
+  forwarding: (deviceId: number) =>
+    api.post<RemoteSiteForwardingResponse>(`/remote-sites/hubs/${deviceId}/forwarding`, {}, GUARDED),
+  /** One site's status, read from its hub now (the wizard's wait for the handshake). */
+  status: (id: number) => api.get<RemoteSiteStatus>(`/remote-sites/${id}/status`),
+  /** Every listed site's status, each hub read once for all its sites; `hub` narrows to one hub. */
+  statuses: (hub?: number) => api.get<RemoteSiteStatusEntry[]>('/remote-sites/status', hub !== undefined ? { params: { hub } } : undefined),
+  /** Add the site router as a device, through the hub's jump host; it is checked before it is saved. */
+  add: (id: number, body: RemoteSiteAddBody) =>
+    api.post<RemoteSiteAddResponse>(`/remote-sites/${id}/add`, body, { timeout: 120_000 }),
+  /** Take the site's peer off the hub (Change Guard), then its device and record. */
+  remove: (id: number, confirmLockout = false) =>
+    api.delete<RemoteSiteRemoveResponse>(`/remote-sites/${id}`,
+      { ...(confirmLockout ? { params: { confirm_lockout: 'true' } } : {}), ...GUARDED }),
+};
+
 export const ipsecTunnelsApi = {
   list: () => api.get<IpsecTunnelView[]>('/ipsec-tunnels'),
   facts: (deviceId: number) => api.get<IpsecFacts>('/ipsec-tunnels/facts', { params: { deviceId }, timeout: 30_000 }),
@@ -3833,7 +4511,24 @@ export const zerotierApi = {
 
 /** Site Wi-Fi (1.2): the site's SSIDs, written onto every AP's own radios. */
 export type SiteWifiBand = 'both' | '2ghz' | '5ghz';
-export type SiteWifiSecurity = 'wpa2' | 'wpa2-wpa3';
+export type SiteWifiSecurity = 'wpa' | 'wpa-wpa2' | 'wpa2' | 'wpa2-wpa3' | 'wpa3';
+/** A radio's channel width in MHz; null leaves the band's radios as they are. */
+export type SiteWifiWidth = '20' | '20/40' | '20/40/80' | '20/40/80/160';
+/** The site's radio and roaming settings. */
+export interface SiteWifiRadioView {
+  width_2ghz: SiteWifiWidth | null; width_5ghz: SiteWifiWidth | null;
+  /** Dual-band networks: 2.4 GHz holds back probe replies so dual-band clients find 5 GHz. */
+  band_steering: boolean;
+  /** dBm: a client that stays below it is disconnected once, to pick a nearer AP. null: off. */
+  roam_signal: number | null;
+  /** 'spread': each AP's 2.4 GHz radio on 1, 6 or 11 in turn. */
+  channels_2ghz: 'spread' | null;
+  avoid_dfs: boolean;
+}
+export interface SiteWifiRadioChangeView {
+  radio: string; band: '2ghz' | '5ghz'; setting: 'width' | 'channel' | 'dfs'; current: string; want: string;
+  state: 'ok' | 'update' | 'blocked'; note: string | null;
+}
 export interface SiteWifiNetworkView {
   id: number; ssid: string; band: SiteWifiBand; vlan_id: number | null; security: SiteWifiSecurity;
   /** Operators only. */
@@ -3853,10 +4548,13 @@ export interface SiteWifiApView {
   bridge?: string | null; filtering?: boolean; blocked?: string | null;
   cells?: SiteWifiCellView[];
   removals?: { iface: string; ssid: string; radio: string }[];
+  radio_changes?: SiteWifiRadioChangeView[];
+  roam_rules?: { networkId: number; ssid: string; state: 'ok' | 'add' | 'update' }[];
   steps?: string[]; cautions?: string[];
 }
 export const siteWifiApi = {
-  list: (siteId: number) => api.get<{ site_id: number; can_write: boolean; networks: SiteWifiNetworkView[] }>('/site-wifi', { params: { site_id: siteId } }),
+  list: (siteId: number) => api.get<{ site_id: number; can_write: boolean; radio: SiteWifiRadioView; networks: SiteWifiNetworkView[] }>('/site-wifi', { params: { site_id: siteId } }),
+  saveRadio: (siteId: number, radio: SiteWifiRadioView) => api.put('/site-wifi/radio', { site_id: siteId, ...radio }),
   create: (body: SiteWifiRequest) => api.post<{ id: number }>('/site-wifi', body),
   update: (id: number, body: SiteWifiRequest) => api.put(`/site-wifi/${id}`, body),
   remove: (id: number) => api.delete(`/site-wifi/${id}`),
@@ -4036,6 +4734,10 @@ export interface SwitchVlanView {
   switches: { name: string; type: string }[];
   vlans: { id: string; switch: string; vlanId: number; ports: string[]; independentLearning: boolean; disabled: boolean }[];
   ports: { name: string; switch: string; vlanMode: string; vlanHeader: string; defaultVlanId: string }[];
+  /** Every port a VLAN entry can list (#592). */
+  memberPorts?: string[];
+  /** 'crs1xx': CRS1xx/2xx chips, whose entries name no switch and ports have no vlan-mode (#592). */
+  family?: 'classic' | 'crs1xx';
   inUse: boolean;
   filteringBridges: string[];
 }

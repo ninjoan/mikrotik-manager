@@ -9,16 +9,19 @@ By default sites only separate what you **see**: every account can see every sit
 separate who can see and change what, give accounts [per-site access](#per-site-access), so
 that a customer's staff reach only their own sites.
 
-## If you run one network, ignore this page
+## If you run one network
 
 On upgrade, a single site named **Default Site** is created and every existing device is
-assigned to it. Nothing moves, no figure changes, and the site selector does not appear.
-You will never meet the concept unless you create a second site.
+assigned to it. The site switcher shows its name. You can keep managing all your devices
+as one network.
 
 ## Creating and switching
 
-The selector sits under the logo in the top-left, below the brand block. It lists your
-sites and offers **New site**, **rename** (the pencil, on hover) and **All sites**.
+The [site switcher](navigation.md#switch-scope-or-manage-sites) sits below the logo.
+Choose a site or group to narrow the current page. When multiple sites are available,
+choose **All Sites** to see them together. Site-limited accounts see **All My Sites**.
+If you can manage sites, the switcher offers **New site** and a pencil beside each site
+for renaming it.
 
 Switching site reloads the data you are looking at. This is intentional and not a
 performance bug: every cached figure belonged to the site you just left, and showing it
@@ -31,7 +34,7 @@ several sites each (#306). Choose a group in the site switcher and every page na
 sites, as it would to one site. A site belongs to at most one group, and devices belong through
 their site, so moving a site into a group brings its devices with it.
 
-Make groups on the **Sites** page under **Groups**: name it and tick its sites. Ticking a site
+Make groups under **Inventory → Sites → Groups**. Name the group and tick its sites. Ticking a site
 that's in another group moves it. A site's group can also be set when editing the site. Deleting
 a group leaves its sites and devices where they are, without a group. Groups are managed by
 fleet-wide accounts, since putting a site in a group gives everyone with access to that group
@@ -58,13 +61,11 @@ site is selected, so the field is always set rather than left empty.
 
 ## The all-sites view
 
-**All sites** in the selector opens a table of every site with its address and device
-count, plus a world map with a pin per geocoded site. Selecting a row switches to that
-site.
+**Inventory → Sites** opens a table of every site with its address and device
+count, plus a world map with a pin per geocoded site. Selecting a row switches to that site.
 
-Choosing **All sites** also makes every other page fleet-wide, which is the honest reading
-of "all sites" — useful for a fleet-wide search, less so for a dashboard that averages
-several unrelated networks.
+Choose **All Sites** in the switcher to change the scope of the page you already have
+open. This is useful for a fleet-wide search or to compare activity across sites.
 
 A pin comes from the site's address, which is geocoded via Nominatim when you save it. When
 the address can't be found, or the pin lands in the wrong place, edit the site and set **Map
@@ -83,7 +84,7 @@ building); 12 is about street level. Blank fits the map to what's on it, as befo
 - and by **Pick on map**. While picking, **Use the map's zoom** takes the zoom you've
 zoomed the picker to.
 
-If **Settings → Dark Site Mode → Maps and address lookup** is off, no geocoding or tile request is made and the map is
+If **Settings → Local-Only Mode → Maps and address lookup** is off, no geocoding or tile request is made and the map is
 hidden; addresses and typed positions are still stored.
 
 ## Site address and device locations
@@ -96,13 +97,62 @@ example another building. Clear it to go back to the site's address.
 Nothing is copied into the devices, so changing a site's address updates every device that
 uses it.
 
+## Floor plans
+
+A site's floor plans show where its gear really is. Open them from **Inventory → Sites** with
+the floor plans button on the site's row. Each floor is either:
+
+- **An uploaded plan:** a PNG or JPEG of the floor, up to 20 MB and 16384 pixels on a side.
+  **Replace plan** swaps the picture; everything placed keeps its spot, since positions are kept
+  as a share of the plan's width and height. Use a replacement of the same shape.
+- **A satellite view:** the satellite map, for a campus, a yard or outdoor gear. It needs
+  [satellite imagery](#satellite-imagery) set up. It opens at the site's map pin; pan and zoom
+  to the building and choose **Save this view** so it always opens there.
+
+**Place gear** opens the list of what can go on the floor:
+
+- the site's managed devices,
+- its SNMP devices, any role ([SNMP devices](gateways.md)),
+- nodes drawn on the [topology map](topology.md),
+- neighbours discovery saw but MikroTik Manager doesn't manage, such as cameras or other brands'
+  switches,
+- labels, such as "IDF closet".
+
+Drag one onto the floor, or pick it and click where it goes. Drag a pin to move it; click one to
+select it and take it off the floor. Each thing has one place in the site, so placing something
+that's on another floor moves it. A device moved to another site leaves this site's floors.
+
+Pins show live status: green online, red offline (pulsing), amber unknown. Gateways are green
+while their SNMP reads work. Topology nodes and neighbours aren't monitored and show grey.
+Outside **Place gear**, clicking a device opens its page, and the page refreshes every 30 seconds.
+
+Anyone who can see the site sees its floor plans. Operators and admins of the site change them.
+Floors and their plans are saved in MikroTik Manager's database, so they're the same in every
+browser and included in [server backups](platform-backup.md).
+
+### Satellite imagery
+
+OpenStreetMap has no satellite imagery, so satellite floors use a provider you have a key for:
+**Mapbox** or **MapTiler**, set by an admin under **Settings → General → Satellite Imagery**.
+
+The browser loads the tiles straight from the provider. Their terms don't allow serving tiles
+through a server, so the key reaches every browser that opens a satellite floor. That's how
+both providers expect their keys to be used:
+
+- **Mapbox:** use a public token (starting `pk.`), never a secret one, and add your MikroTik
+  Manager address to the token's URL restrictions.
+- **MapTiler:** add your MikroTik Manager address to the key's allowed HTTP origins.
+
+If **Settings → Local-Only Mode → Maps and address lookup** is off, satellite floors aren't shown.
+Uploaded plans still work, since they come from MikroTik Manager itself.
+
 ## Per-site access
 
 An account can be limited to particular sites, with its own role in each: **admin**,
 **operator** or **viewer**. Everyone else keeps fleet-wide access under their normal role,
 which is every account until you change it, so upgrading changes nothing.
 
-Set it under **Settings → Users & Roles**: click the globe icon on a user, choose
+Set it under **Settings → Users**: click the globe icon on a user, choose
 **Specific sites** (**Specific groups and sites** once there are groups), and pick a role for
 each. A role in a group reaches every site in it, including sites added to the group later; a
 site reached both ways gets the higher of the two roles. **Whole fleet** undoes it. It applies on
@@ -128,7 +178,7 @@ What a site-limited account gets:
   actions such as trusting a changed certificate. They can't manage users, SSO, alerting, API
   tokens, encryption or other fleet settings, and admin-only fleet-wide credential presets are
   as closed to them as to an operator. They do manage their own sites' credential presets
-  under **Operations → Credentials**.
+  under **Security & Access → Credentials**.
 - **Bulk work within its sites.** Bulk commands (site admins only) and firmware rollouts are
   available only if every device in them is in the account's sites. "Apply to all" actions (SNMP, LLDP, Backup
   all) skip sites where it's only a viewer.
@@ -137,7 +187,7 @@ What a site-limited account gets:
 
 Not available to site-limited accounts, because each covers the whole fleet:
 
-- Alert rules, channels and history; Settings other than **My Password**.
+- Alert rules, channels and history; Settings outside **My Account**.
 - Creating or deleting sites, editing shared command templates, poller health, and
   dismissing insights.
 

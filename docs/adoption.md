@@ -12,7 +12,8 @@ and no default route, so a new switch is visible the moment it is plugged in —
 itself over MNDP and every managed neighbour reports it — but nothing can reach it. Until now
 that meant Winbox and a MAC address. The platform can now configure it for you.
 
-Both start the same way: **Devices → Discover**, then **Adopt Device** on the row.
+To start either workflow, open **Inventory → Devices**, choose **Discover**, and
+select **Adopt Device** on the row.
 
 ## What it detects, and how
 
@@ -43,6 +44,13 @@ it is already using.
 a sticker rather than a blank one, so there is nothing to pre-fill and nothing to guess. There
 is no default and the API refuses the request without it.
 
+**Or a new password, for a unit that has none** (#648). Older units, and ones reset without a
+printed password, log in as `admin` with no password. Tick **This device has no password** and
+enter a new password, at least 8 characters, twice. Once the device is confirmed
+factory-default, adoption sets that password first, logs in with it, and only then changes
+anything else. If either step fails, adoption stops there. The device is registered with the new
+password.
+
 **A managed device on the same broadcast domain.** The manager has no path to a factory device,
 but a neighbour does. One is borrowed for about a minute. Any device that can see the new one
 is offered; pick whichever you would rather touch.
@@ -56,7 +64,7 @@ gateway strands the device on both networks at once.
 |---|---|
 | **Static** | Address, prefix and gateway. The prefix is not assumed to be /24, the gateway is not assumed to end in `.1`, and the gateway is checked to be reachable from the address |
 | **DHCP** | A client is added and the lease read back to learn where the device landed. Consider a reservation — infrastructure benefits from a stable address |
-| **Management VLAN** | Either option, on a tagged VLAN. A `bridge-vlanN` sub-interface is created to carry the address |
+| **Management VLAN** | Either option, on a tagged VLAN. A `bridge-vlanN` sub-interface is created to carry the address, and put in the same interface lists as the bridge (LAN, on the factory config), so the factory firewall lets management in on it |
 
 A static address is checked against the network first, using both ARP and ping from the
 borrowed neighbour. Neither is sufficient alone: an address can answer ping while being absent
@@ -107,13 +115,16 @@ no encrypted path to a device in that state. It travels only between the borrowe
 the new device, on your local segment, for the duration of the adoption.
 
 Changing the password afterwards is worth doing regardless: the factory one is printed on the
-chassis and known to anyone with physical access.
+chassis and known to anyone with physical access. A new password set for a unit that had none
+travels the same way, once.
 
 ## Troubleshooting
 
 | Symptom | Cause |
 |---|---|
 | "Could not authenticate" | Wrong password. It is on the sticker, not blank |
+| "didn't accept an empty password" | **This device has no password** was ticked, but the device has one. Enter it instead |
+| "Couldn't set the new password" | The device refused the change. Nothing else was changed, and it still has no password |
 | "does not look factory-default" | The device is in service. Add it normally with its credentials. Confirming it is factory-default in the dialog overrides only the guess made before connecting, not this check |
 | "is not *MAC*" | A different device answered on that address, often a second unadopted unit on `192.168.88.1`. Adopt one at a time |
 | "is not free" | Something already answers at that address |
@@ -124,5 +135,5 @@ chassis and known to anyone with physical access.
 ## What it does not do
 
 It does not configure anything beyond addressing and identity — no VLANs, no ports, no
-firewall. Use [templates](commands.md#templates) and [bulk commands](commands.md) once the
+firewall rules, beyond putting a management VLAN in the bridge's interface lists. Use [templates](commands.md#templates) and [bulk commands](commands.md) once the
 device is under management.

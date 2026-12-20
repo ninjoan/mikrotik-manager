@@ -6,6 +6,9 @@ import TopologyOnlyLayout from './components/layout/TopologyOnlyLayout';
 import LoginPage from './pages/LoginPage';
 import DashboardPage from './pages/DashboardPage';
 import SitesPage from './pages/SitesPage';
+import FloorPlansPage from './pages/FloorPlansPage';
+import IpamPage from './pages/IpamPage';
+import IpamSubnetPage from './pages/IpamSubnetPage';
 import SiteLanding from './components/SiteLanding';
 import DevicesPage from './pages/DevicesPage';
 import DeviceDetailPage from './pages/DeviceDetailPage';
@@ -13,6 +16,11 @@ import ClientsPage from './pages/ClientsPage';
 import EventsPage from './pages/EventsPage';
 import FirewallEventsPage from './pages/FirewallEventsPage';
 import SessionsPage from './pages/SessionsPage';
+import ClientIsolationPage from './pages/ClientIsolationPage';
+import GeoListsPage from './pages/GeoListsPage';
+import SnmpDevicePage from './pages/SnmpDevicePage';
+import UnifiDevicePage from './pages/UnifiDevicePage';
+import UnifiConsolePage from './pages/UnifiConsolePage';
 import TopologyPage from './pages/TopologyPage';
 import BackupsPage from './pages/BackupsPage';
 import FirmwarePage from './pages/FirmwarePage';
@@ -22,6 +30,7 @@ import UserManagerPage from './pages/UserManagerPage';
 import CredentialsPage from './pages/CredentialsPage';
 import CertificatesPage from './pages/CertificatesPage';
 import CommandsPage from './pages/CommandsPage';
+import TimedChangesPage from './pages/TimedChangesPage';
 import TemplatesPage from './pages/TemplatesPage';
 import SettingsPage from './pages/SettingsPage';
 import OidcCallbackPage from './pages/OidcCallbackPage';
@@ -46,6 +55,7 @@ import NetworkServicesDiscoveryPage from './pages/NetworkServicesDiscoveryPage';
 import TrafficAnalyticsPage from './pages/TrafficAnalyticsPage';
 import SecurityPage from './pages/SecurityPage';
 import ChangePasswordPage from './pages/ChangePasswordPage';
+import DisplayPairPage from './pages/DisplayPairPage';
 import SupportFilesPage from './pages/SupportFilesPage';
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
@@ -78,6 +88,7 @@ export default function App() {
     <BrowserRouter>
       <Routes>
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/display" element={<DisplayPairPage />} />
         <Route path="/change-password" element={<ChangePasswordPage />} />
         <Route path="/auth/callback" element={<OidcCallbackPage />} />
         <Route
@@ -97,6 +108,8 @@ export default function App() {
           <Route path="events" element={<EventsPage />} />
           <Route path="firewall-events" element={<FirewallEventsPage />} />
           <Route path="sessions" element={<SessionsPage />} />
+          <Route path="client-isolation" element={<ClientIsolationPage />} />
+          <Route path="geo-lists" element={<GeoListsPage />} />
           <Route path="topology" element={<TopologyPage />} />
           <Route path="backups" element={<BackupsPage />} />
           <Route path="firmware" element={<FirmwarePage />} />
@@ -106,8 +119,17 @@ export default function App() {
           <Route path="support-files" element={<SupportFilesPage />} />
           <Route path="certificates" element={<CertificatesPage />} />
           <Route path="commands" element={<CommandsPage />} />
+          <Route path="timed-changes" element={<TimedChangesPage />} />
           <Route path="templates" element={<TemplatesPage />} />
           <Route path="sites" element={<SitesPage />} />
+          <Route path="sites/:siteId/floor-plans" element={<FloorPlansPage />} />
+          <Route path="ipam" element={<IpamPage />} />
+          {/* SNMP gateways are a collection of the Devices page (#607). */}
+          <Route path="gateways" element={<Navigate to="/devices?type=GW" replace />} />
+          <Route path="snmp-devices/:id" element={<SnmpDevicePage />} />
+          <Route path="unifi-devices/:id" element={<KeyedByParam param="id"><UnifiDevicePage /></KeyedByParam>} />
+          <Route path="unifi-consoles/:id" element={<KeyedByParam param="id"><UnifiConsolePage /></KeyedByParam>} />
+          <Route path="ipam/subnet" element={<IpamSubnetPage />} />
           <Route path="settings" element={<SettingsPage />} />
           {/* Legacy routes — consolidated in the v0.16.4 UI reorganization */}
           <Route path="switches" element={<Navigate to="/devices?type=SW" replace />} />

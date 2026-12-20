@@ -132,12 +132,11 @@ password in the app to rotate it.
 
 ## Time display
 
-Times show in 24-hour format unless you choose otherwise, in **Settings → General → Time
-format**.
+Times show in 24-hour format unless you choose otherwise, in **Settings → Preferences** and **Settings → General**.
 
-- **System default**, for fleet admins: **24-hour** (the default), **12-hour (AM/PM)**, or
+- **Default Time Format**, for fleet admins: **24-hour** (the default), **12-hour (AM/PM)**, or
   **Browser default**, which follows each browser's language settings.
-- **My time format**, for every account, including site-scoped and SSO-only ones: follow the
+- **My Time Format**, for every account, including site-scoped and SSO-only ones: follow the
   system default, or pick one of the three for yourself. It's saved to your account, so it
   follows you to other browsers, and changing the system default doesn't override it.
 
@@ -150,7 +149,7 @@ pickers keep their regional format.
 
 ## Appearance
 
-**Settings → General → Appearance** sets how the manager looks to you, from
+**Settings → Preferences → Appearance** sets how the manager looks to you, from
 [@kraken-XIV](https://github.com/kraken-XIV)'s proposal in #329. It's kept in this browser, so
 each person, and each browser, can have their own.
 
@@ -158,15 +157,15 @@ each person, and each browser, can have their own.
   changes with it. The moon and sun in the top bar switch between light and dark. Your username
   at the right of the top bar opens **My Account** (your password and two-factor sign-in) and
   **Sign out** (#548, from [@hawkinslabdev](https://github.com/hawkinslabdev)).
-- **Accent colour:** blue (the default), indigo, violet, emerald, teal, amber, rose, or your own
-  colour from the rainbow swatch. Buttons, links, tabs, selections and highlights take it. Where a
-  colour is too light to carry white text, the manager uses a darker shade of it, so buttons stay
-  readable. Chart series, map pins and status colours (green, amber, red) don't change.
+- **Accent color:** blue (the default), indigo, violet, emerald, teal, amber, rose, or your own
+  color from the rainbow swatch. Buttons, links, tabs, selections and highlights take it. Where a
+  color is too light to carry white text, the manager uses a darker shade of it, so buttons stay
+  readable. Chart series, map pins and status colors (green, amber, red) don't change.
 - **Dark surfaces:** **Slate**, as before, or **Midnight**, near-black for dark rooms and OLED
   screens.
 - **Faceplate ports:** **Ports** (the default) draws each port on a device's Ports tab as the
   hardware looks: RJ45 jacks, SFP cages, QSFP28 and QSFP-DD cages, and broken-out cages as their
-  lanes inside one cage outline. Up ports take the accent colour, with a green link light. **Tiles**
+  lanes inside one cage outline. Up ports take the accent color, with a green link light. **Tiles**
   brings back the plain green and red squares.
 - **Traffic graphs:** **Volume** (the default) plots what each point of a traffic chart adds up,
   in bytes and packets: 4.2 GB at 19:45 is the traffic of the 15 minutes up to 19:45 on a 24-hour
@@ -181,6 +180,18 @@ each person, and each browser, can have their own.
   screen. **Comfortable** brings back the roomier spacing from before. On the Clients list,
   Compact puts a client's MAC and vendor on one line.
 
+## Printing
+
+Print a page from your browser (Ctrl+P, or ⌘P on a Mac) for a paper copy (#630). The menu, the
+top bar and the page's buttons are left out, every row of every table prints across as many sheets
+as it takes, and the page prints in the light theme even when you use the dark one.
+
+- **Ports:** the faceplate is scaled to fit the paper's width, with the whole port table under it.
+- **Topology:** the whole map is fitted to the page, with the legend and tables after it. A wide
+  network prints small on portrait paper: choose landscape, or use **Export** for an image to
+  print at any size.
+- **Clients:** the page of clients on screen prints. Set it to 200 a page first for more.
+
 ## Sessions
 
 A sign-in lasts up to 24 hours, but every request checks the account as it is now, so a
@@ -191,6 +202,8 @@ session ends straight away when:
   sessions, in every browser);
 - the user **changes their own password** (all their other sessions; the browser they
   changed it in stays signed in);
+- an admin uses **Sign out everywhere** on the account in **Settings → Users** (all of its
+  sessions, displays included);
 - the account is **deleted**.
 
 The role in effect is always the account's current one. Open live-update and terminal
@@ -198,9 +211,37 @@ connections are checked again every minute and closed when their session has end
 terminal re-checks the account before it opens a shell. Before 0.24.46 a session kept its
 original role and access for its full 24 hours, whatever happened to the account.
 
-An admin who resets their *own* password from **Settings → Users & Roles** is signed out and
+An admin who resets their *own* password from **Settings → Users** is signed out and
 signs in again with the new one. API tokens are separate and unaffected: revoke those
 under **Settings → Automation → API Tokens**.
+
+### Displays (TV and wall screens)
+
+A TV, projector or wall screen can sign in without anyone typing a password on it (#581):
+
+1. In **Settings → Users**, add a **Viewer** (or **Topology viewer**) account for the screen,
+   for example `lobby-tv`. One account per screen lets you sign one out without the others.
+2. On the screen, open the manager and choose **Sign in a TV or wall screen** on the sign-in
+   page (or go straight to `/display`). It shows an 8-character code.
+3. On your own computer, in **Settings → Users**, choose **Pair a Display**, enter the code
+   and pick the account. The screen signs in by itself within a few seconds.
+
+A display session:
+
+- is **read-only**, whatever the account's role: the server refuses everything but reads
+  from it, so it can't change a setting or its own password;
+- sees what its account sees: the account's sites, or only the map for a Topology viewer;
+- lasts 30 days and renews itself while the screen is on, so it doesn't need signing in
+  again;
+- ends with **Sign out everywhere** on its account, a password reset or role change, or
+  deleting the account.
+
+A code lasts 10 minutes; the screen shows a new one when it runs out. Only a fleet admin
+can approve a code, and the screen collects its session with a secret that never leaves it,
+so someone who only sees the code can't use it.
+
+There's no way to skip signing in by IP address: behind a reverse proxy or NAT every client
+can look like the same address.
 
 ## Secret management (self-healing)
 
@@ -278,7 +319,7 @@ manager to a new host with only a database dump: restore `secrets.json` and rest
 
 ## Backing up the manager
 
-**Settings → Backup & Restore** makes encrypted backups of the manager, on a schedule if you
+**Settings → Server Backup** makes encrypted backups of the manager, on a schedule if you
 like, and copies them to S3, SFTP or email. It also restores them, including onto a new
 server. See [Backing up MikroTik Manager](platform-backup.md), which also lists what to keep
 if you'd rather back up by hand.
@@ -292,8 +333,8 @@ These are edited in the Settings UI and take effect without a restart:
 | Change Guard | `change_guard_enabled`, `change_guard_mode`, `change_guard_timeout_sec` | [Change Guard](change-guard.md) |
 | Config Health | `config_health_enabled`, `config_health_interval_min` | [Change Guard](change-guard.md) |
 | Polling | fast / slow / log intervals, MAC scan, spectral and AP scan cadence | Settings → Polling |
-| Config snapshots | `config_snapshot_enabled`, `config_snapshot_on_change`, `config_snapshot_interval_min`, `config_snapshot_retention` | Settings → General |
-| NetFlow | collector address and port, version, retention, top-N clients | Network Services → NetFlow |
+| Config snapshots | `config_snapshot_enabled`, `config_snapshot_on_change`, `config_snapshot_interval_min`, `config_snapshot_retention` | Settings → Change Control |
+| NetFlow | collector address and port, version, retention, top-N clients | Connectivity → Network Services → NetFlow |
 | Alerting | rules, thresholds, cooldowns, channels | [Alerting](alerting.md) |
 
 ### Who sees Settings
@@ -426,6 +467,7 @@ Then `docker compose up -d`.
 |---|---|---|
 | `TLS_MODE` | `https` | `proxy` serves the app on `HTTP_PORT` and on `HTTPS_PORT` with the manager's certificate. `http` serves the app on `HTTP_PORT` only. |
 | `TRUSTED_PROXIES` | *none* | Your proxy's address or range (CIDR), comma-separated, IPv4 or IPv6. Only requests from these addresses may say who the client is (`X-Forwarded-For`) and that the browser used HTTPS (`X-Forwarded-Proto`). |
+| `BACKEND_TRUSTED_PROXIES` | *unset (one hop)* | The same allowlist for requests that reach the API directly, such as through a multi-hop proxy chain. Only these peers' `X-Forwarded-*` headers are believed. |
 | `CORS_ORIGIN` | | The address people type in the browser, as the proxy serves it. The browser sends it with every request, and the API refuses origins not on the list. |
 
 Point the proxy at `http://<manager host>:<HTTP_PORT>`, or use
@@ -481,9 +523,19 @@ Audit Log**. A proxy on the same host usually arrives from the Docker network's 
 port. Its upstream is then `http://nginx:80`, and `TRUSTED_PROXIES` is the proxy container's
 address, or the network's range such as `172.18.0.0/16`.
 
+**Multi-hop proxies.** Compose's nginx is trusted as exactly one hop. When traffic reaches
+the backend through more than one proxy — a second proxy hop, a service mesh, or a load
+balancer that does not go through the nginx edge — set `BACKEND_TRUSTED_PROXIES` on the
+backend to the addresses or CIDR range of the proxy that connects to it, for example
+`BACKEND_TRUSTED_PROXIES=10.0.0.0/8`. The API walks the socket peer's forwarded chain from
+right to left and stops at the first address outside the list, so a client cannot claim an
+address by adding its own `X-Forwarded-For` entries. A malformed entry stops startup rather
+than silently widening what is believed.
+
 **SSO** builds its redirect address from the host and scheme the proxy forwards, so it works
-as long as `TRUSTED_PROXIES` is right. If your provider still rejects the callback, set
-**Public base URL** in the SSO settings (see [SSO](sso-oidc.md)).
+as long as `TRUSTED_PROXIES` (or `BACKEND_TRUSTED_PROXIES` on the direct path) is right. If
+your provider still rejects the callback, set **Public base URL** in the SSO settings (see
+[SSO](sso-oidc.md)).
 
 ### Examples
 
@@ -632,16 +684,16 @@ Base images and the database images are pinned by digest, so a tag moved upstrea
 what's built or run until an update is reviewed.
 
 
-## Dark Site Mode
+## Local-Only Mode
 
-**Settings → Dark Site Mode** lists every feature that makes a request to the
+**Settings → Local-Only Mode** lists every feature that makes a request to the
 internet on its own, with where each one goes and what stops working without it. Each can be
 turned off individually. All are **on** by default, except anonymous usage statistics, which
 is off unless a fleet admin turns it on (**Enable all** leaves it alone).
 
 | Feature | Destination | When off |
 |---|---|---|
-| Maps and address lookup | `*.tile.openstreetmap.org`, `nominatim.openstreetmap.org` | No location maps; addresses are kept as text |
+| Maps and address lookup | `*.tile.openstreetmap.org`, `nominatim.openstreetmap.org`, and `api.mapbox.com` or `api.maptiler.com` when [satellite imagery](sites.md#satellite-imagery) is set up | No location maps or satellite floor plans; addresses are kept as text, uploaded floor plans still work |
 | Platform update check | `raw.githubusercontent.com` | The dashboard does not report newer releases |
 | Daily RouterOS update check | MikroTik's update servers, contacted **by each device** | Devices are not asked daily; the on-demand button still works |
 | RouterOS changelogs | `download.mikrotik.com` | Release notes are not shown |

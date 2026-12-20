@@ -3,6 +3,731 @@
 1.2 is in beta on the `dev` branch and the `:beta` images
 ([release channels](configuration.md#release-channels)). For stable, stay on 1.1 below.
 
+## 1.2.0-beta.63
+
+- **Connect remote site**
+  ([#567](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/567), thanks rem5411 for the use case). A router behind NAT (an ISP box, double
+  NAT, a dynamic address, LTE or CGNAT) dials a managed router with a public address, the hub,
+  over WireGuard, and the manager reaches it through the hub as its jump host. **Devices →
+  Connect remote site** turns on SSH forwarding on the hub if needed, makes the site's key pair
+  in your browser, adds its peer on the hub under Change Guard, and gives one script to paste
+  into the site router, safe to run twice. Once the hub sees a handshake, **Add** adds the router.
+  Nothing new listens on the internet, the manager never keeps the site's private key, removing
+  a site takes its peer off the hub, and a hub that goes down alerts once rather than once per
+  site. For now it manages the site router, not the devices behind it. See
+  [Remote sites](remote-sites.md), which also compares it with a jump host and Back To Home.
+- **A jump host's managed router.** A jump host can name the router it is, once the manager
+  monitors it. Devices reached through it, with nothing managed above them on the map, then have
+  that router as their way up for alerts, so when it goes down it alerts once, saying how many devices are behind it. See
+  [Jump hosts](jump-hosts.md#adding-one).
+
+## 1.2.0-beta.62
+
+- **Expand all clients on the map, and clients that stay with their device**
+  ([#644](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/644), thanks cybr4nx). **Expand clients** opens every client chip at once. A
+  chip and its clients now move with their device when it's dragged, and where you put them is
+  kept next to the device rather than at a spot on the map. Before, a client or chip placed by
+  hand stayed behind when its device moved, and could open far off screen. Places saved before
+  are kept where they still make sense; ones left far behind are laid out afresh. See
+  [Client devices](topology.md#client-devices).
+- **Fix: a gateway added as an SNMP device in two sites is drawn once** on the all-sites map.
+  The second copy sat on its own, linked to nothing, beside the one merged with UniFi.
+- **Fix: the map's arrangement saves with By VLAN on.** A VLAN chip's name has spaces in it, and
+  the server refused the whole save while one was on screen, so moves made then were lost. Also
+  in 1.1.28.
+
+## 1.2.0-beta.61
+
+- **Fix: a client that moved to another subnet shows at its current address and port**
+  ([#646](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/646), thanks ebs-10). A client with a reservation in two subnets keeps both
+  leases bound, and a switch keeps the old VLAN's host table entry until it ages out; the one
+  listed last was used, so a moved client could show its old address and sit on its old port or
+  a switch's uplink. Also in 1.1.27.
+
+## 1.2.0-beta.60
+
+- **Adopt a device that has no password**
+  ([#648](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/648), thanks ebs-10). Older units, and ones reset without a printed
+  password, log in as `admin` with none, and had to be given one in WinBox before they could be
+  adopted. In **Adopt Device**, tick **This device has no password** and enter a new one: adoption
+  sets it as soon as the device is confirmed factory-default, logs in with it, and only then goes
+  on. See [What you need](adoption.md#what-you-need).
+
+## 1.2.0-beta.59
+
+- **Fix: blank map for topology viewers**
+  ([#645](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/645), thanks cybr4nx). An account with the **Topology Only** role saw a blank
+  page: such accounts aren't sent device addresses, and the map's device cards expected one.
+  The map shows again, without addresses.
+- **Fix: clients on the map sit where the Clients page puts them**
+  ([#646](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/646), thanks ebs-10). Also in 1.1.26.
+- **Fix: a client's address follows it to a new VLAN**
+  ([#595](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/595), thanks cybr4nx). An address learned from a MikroTik was kept for good,
+  so a client moved to another VLAN showed its old address even when a firewall or UniFi console
+  had the new one. An address no MikroTik has confirmed for 15 minutes is now replaced.
+- **Fix: GRE tunnels through NAT on the map**
+  ([#627](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/627), thanks revellion). A GRE, IPIP or EoIP tunnel was drawn only when
+  its remote address belonged to another managed device, which isn't so behind NAT. The two ends
+  are now also matched when their tunnel interfaces share a subnet, and IPv6 tunnels (GRE6,
+  IPIPv6, EoIPv6) are read too.
+- **Fix: one line for a cable reported by LLDP and CDP**
+  ([#647](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/647), thanks Vaso73). Also in 1.1.26.
+
+## 1.2.0-beta.58
+
+- **UniFi consoles.** Add a UniFi console under **Devices → Add device → UniFi console** with
+  its address and an API key made on the console (**Settings → Control Plane → Integrations**).
+  Every device it has adopted joins **Devices** by role, in its own **UniFi** group, with its own
+  page: ports, radios, uplink and connected clients. The console's page shows its clients,
+  networks, Wi-Fi and firewall zones and policies. UniFi devices are drawn on the topology map,
+  and clients get the UniFi access point they're on. Devices that are offline when the console is
+  first read stay quiet until they've been online. With a key that allows it, you can restart a
+  device or power-cycle a PoE port, with **Review changes** first. Read-only otherwise. See
+  [UniFi consoles](unifi.md).
+- **Fix: firewall API keys after a key change**
+  ([#595](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/595)). Changing MikroTik Manager's encryption key now
+  re-encrypts the OPNsense and pfSense API keys and secrets too, so those firewalls keep working.
+
+## 1.2.0-beta.57
+
+- **Isolate clients by VLAN**
+  ([#590](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/590), thanks cybr4nx). **Client Isolation** has a new **By VLAN** section next
+  to port tags: add a VLAN, turn isolation on and pick a horizon, then apply it device by device
+  under Change Guard. It covers the access ports whose untagged VLAN is that VLAN, on bridges with
+  VLAN filtering on. Trunks and each device's way up to its upstream device are left alone. See
+  [By VLAN](client-isolation.md#by-vlan).
+- **Horizon column in the port table**
+  ([#643](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/643), thanks cybr4nx). A switch's **Ports** tab shows each bridge port's
+  horizon next to its PVID, blank when it has none. See
+  [Ports and the faceplate](devices.md#ports-and-the-faceplate).
+
+## 1.2.0-beta.56
+
+- **Pick bridge colors on the faceplate**
+  ([#642](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/642), thanks cybr4nx). With **Port colors** on **Bridges**, click a
+  bridge's color in the list beside the switch to pick another. It changes for every bridge of
+  that name on every device; the **×** puts back the color it started with. See
+  [Port colors](devices.md#port-colors).
+- **Fixed: a scheduled backup skipped after its time was moved**
+  ([#641](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/641), thanks ebs-10). A scheduled run within an hour of the last one was
+  skipped without a word, even after a restart, so moving the time a few minutes ahead to test it
+  did nothing. Each scheduled time now runs, and a device whose scheduled backup fails is logged
+  with the reason.
+
+## 1.2.0-beta.55
+
+- **Binary backups**
+  ([#641](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/641), thanks ebs-10). **Settings → Device Backups → Backup format** can now make
+  RouterOS's own `.backup` file next to the `.rsc` export, or instead of it, for scheduled,
+  manual and pre-upgrade backups. Sites and devices can choose differently. A binary backup
+  brings the same router back exactly, users and certificates included. It's saved over SSH,
+  can have a password, is encrypted on disk, and only admins can download it; you load it on
+  the router yourself. See [Binary backups](backups.md#binary-backups).
+- **Sort the route tables by more than one column**
+  ([#638](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/638), thanks Ron). Shift-click a second header, for example Table and then
+  Destination. Up to three columns. See [Routing](network-services.md#routing).
+
+## 1.2.0-beta.54
+
+- **Fixed: discovered devices at a new site marked as another site's**
+  ([#640](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/640), thanks dougoman-afk), as in 1.1.24.
+
+## 1.2.0-beta.53
+
+- **Client addresses from OPNsense and pfSense**
+  ([#595](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/595), thanks cybr4nx). pfSense doesn't publish its ARP table or DHCP leases over
+  SNMP, so its clients stayed without addresses. A gateway's page now has a **Firewall API**
+  card: OPNsense (API key and secret), pfSense 26.07's built-in API (username and password) or
+  the pfSense REST API package (API key). Its ARP table fills in client addresses on every
+  network it routes, and its DHCP leases fill in missing host names, read only, with each SNMP
+  read. See [Firewall API](gateways.md#firewall-api-opnsense-and-pfsense).
+- **More BGP settings, and BGP instances**
+  ([#629](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/629), thanks Ron). A connection can have default originate, redistribute, keep sent
+  attributes, remove private AS and an accepted-prefixes list. BGP instances (RouterOS 7.20 and
+  later) can be added, changed and removed on the BGP sub-tab. An instance a connection or area
+  still uses can't be removed, BGP or OSPF, and removing one asks for its name. See
+  [Routing](network-services.md#routing).
+- **Sort the route tables**
+  ([#638](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/638), thanks Ron). Click a column header of a device's IPv4 or IPv6 routes to sort
+  by it; addresses sort as addresses, and the choice is remembered in your browser.
+- **Fixed: a country list on routers in two sites couldn't be deleted**
+  ([#639](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/639), thanks Ron). With one site picked at the top, **Delete** and **Sync Now** now
+  work on that site's routers, and the list stays on the other sites'. With **All sites**
+  picked, Delete removes it everywhere. See [Country and AS lists](geo-lists.md).
+
+## 1.2.0-beta.52
+
+- **Technitium DNS Server as a DNS log source**
+  ([#636](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/636), thanks revellion). **Settings → DNS Logs** reads Technitium's query log, next
+  to AdGuard Home and Pi-hole, with an API token or a username and password. It needs a query
+  log app (Query Logs (Sqlite) from its App Store, say), and like AdGuard Home it logs the
+  addresses each name answered with. See
+  [Names looked up](traffic.md#names-looked-up-adguard-home-pi-hole-and-technitium).
+- **A Huawei switch's CPU, memory, temperature and model**
+  ([#607](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/607), thanks FlavioPosto). Read from Huawei's own MIB, where the standard ones leave
+  them out, and the model from the switch's description.
+- **Port VLANs on a bridge running MVRP**
+  ([#637](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/637), thanks ddavehauser). Changing a port's VLAN on such a bridge sets only its PVID
+  and frame types, and leaves the bridge VLAN table to MVRP. See
+  [Q-in-Q and MVRP](devices.md#q-in-q-and-mvrp).
+
+## 1.2.0-beta.51
+
+- **More BGP connection settings**
+  ([#629](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/629), thanks Ron). A connection can now have its **advertised networks** (an address
+  list, `output.network`), a **local address** and the **nexthop choice**. The input and output
+  filters are picked from the route filter chains on the device, and on RouterOS 7 the remote AS
+  can be left empty, so the connection takes the AS the peer gives. See
+  [Routing](network-services.md#routing).
+- **BFD on a device's Routing tab**
+  ([#629](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/629), thanks Ron). The new **BFD** sub-tab sets up which interfaces run BFD, for
+  which addresses and how fast, and lists the sessions. The Routing sub-tabs are now in the order
+  a router is usually set up: VRFs, Tables, Route Filters, IPv4 and IPv6 Routes, Rules, BFD,
+  IS-IS, OSPF and BGP.
+- **Testing releases on a package mirror**
+  ([Discussion #85](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/85), thanks twsteve). A mirror can be set to the **testing** channel. Its
+  release candidates and betas are offered only to devices whose own update channel is testing or
+  development. See [Local package mirror](firmware.md#local-package-mirror).
+- **Whether an SNMP device is up, on the map**
+  ([#607](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/607), thanks FlavioPosto). An SNMP device's box has a status dot like a managed
+  device's: green when its last read worked, red when it failed.
+- **Fixed: Save SNMP walk failing with a 504**
+  ([#607](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/607), thanks FlavioPosto). A walk takes up to two minutes, longer than a reverse
+  proxy in front of MikroTik Manager may wait. It now carries on in the background, and the page
+  saves the file when it's done.
+- **Fixed: IPAM duplicates from addresses nothing had confirmed**
+  ([#628](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/628), thanks azizfayziev). A device still listing a client with an old address made
+  IPAM report it in use twice. An address now also has to have been seen in the last half hour.
+- **Fixed: a Grandstream access point's total one higher than its radios'**
+  ([#607](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/607), thanks azizfayziev). A client row with only a MAC, one joining or just gone, is
+  left out.
+- **Fixed: an idle wifi radio showing "Enabled, not running"**
+  ([#634](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/634), thanks hoga2443), as in 1.1.23.
+- **Fixed: long addresses running out of their box on the map**
+  ([#635](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/635), thanks revellion), as in 1.1.23.
+
+## 1.2.0-beta.50
+
+- **Faceplates for several devices at once**
+  ([#631](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/631), thanks cybr4nx). The **Devices** page has a **Table | Faceplates** switch:
+  **Faceplates** shows the faceplate of every device the list's filters leave, one above the
+  other, all with the same **Port colors**. Ports are selected and changed as on each device's
+  **Ports** tab, and **All faceplates** on that tab opens the view for every switch. See
+  [Several switches at once](devices.md#several-switches-at-once).
+- **Port colors by bridge and by 802.1X**
+  ([#631](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/631)). **Port colors** has two more choices: **Bridges** colors each port by the
+  bridge it's in, and **802.1X** marks the ports that authenticate clients. See
+  [Port colors](devices.md#port-colors).
+- **PoE ports on the faceplate**
+  ([#632](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/632), thanks cybr4nx). A port that can give PoE has a small bolt, amber while it's
+  powering something and gray while it isn't.
+- **BGP connection options, and editing connections**
+  ([#629](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/629), thanks Ron). A BGP connection can now have its input and output filters,
+  a TCP MD5 key, multihop, BFD and the input and output affinity, and a connection can be
+  edited rather than deleted and added again. See [Routing](network-services.md#routing).
+- **Printing**
+  ([#630](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/630), thanks cybr4nx). A printed page leaves out the menus and prints in full, in
+  the light theme: a faceplate is fitted to the paper, and so is the map. See
+  [Printing](configuration.md#printing).
+- **Every SNMP device on the map**
+  ([#607](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/607), thanks FlavioPosto). An SNMP device the map doesn't find as a neighbour,
+  one on a VLAN shared with many others say, is now drawn anyway, where you can place it. See
+  [On the map](gateways.md#on-the-map).
+- **Fixed: editing a country or AS list for one site took it off the other sites' routers**
+  ([#594](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/594), thanks Ron). With one site picked at the top, or with an account for some
+  sites only, saving a list now leaves its routers in other sites as they were.
+- **Fixed: adopting a device onto a management VLAN cut off management**
+  ([#633](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/633), thanks ebs-10). The new VLAN interface wasn't in the LAN interface list, so
+  the factory firewall dropped everything but ping on it. It now joins the same lists as the
+  bridge. See [Addressing](adoption.md#addressing).
+- **Fixed: read-only accounts could see BGP, OSPF and tunnel keys.** BGP's TCP MD5 key, OSPF's
+  authentication key and a tunnel's IPsec secret are now masked for them, as passwords are.
+
+## 1.2.0-beta.49
+
+- **Site-to-site WireGuard**
+  ([#626](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/626), thanks Ron).
+  **Network Services → Tunnels** has a wizard that joins two routers with a WireGuard tunnel,
+  its own interface on each, with static routes or OSPF over it. MikroTik Manager makes the
+  keys, and an end behind NAT connects out to the other one. A tunnel MikroTik Manager reaches
+  a router through locks itself, and you can lock any other: a locked tunnel can only change
+  its networks. See [Site-to-site WireGuard](network-services.md#site-to-site-wireguard).
+- **Grandstream access points**
+  ([#607](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/607), thanks
+  azizfayziev). A Grandstream GWN access point read over SNMP shows its model, radios, SSIDs
+  and a list of connected clients on its page. See [SNMP devices](gateways.md).
+- **Add a discovered neighbour over SNMP**
+  ([#607](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/607), thanks
+  FlavioPosto). A device in **Discovered Devices** that's already added over SNMP is marked
+  **SNMP** and no longer offered for adoption. Any other gets **Add over SNMP**, which fills in
+  its name and address.
+- **IPAM no longer reports old addresses as conflicts**
+  ([#628](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/628), thanks
+  azizfayziev). A client that moved to a new address could still be listed at the old one, from
+  a switch or an SNMP table that hadn't caught up, and show up as a duplicate. IPAM and the
+  Clients page now use the address it was last seen with. See [Problems](ipam.md#problems).
+- **Save SNMP walk** now also masks MAC addresses written as text in a table's index, as in
+  Grandstream's client table, and leaves out the access point's name and clients' host names.
+
+## 1.2.0-beta.48
+
+- **A warning when a tunnel's networks already go somewhere else**
+  ([#605](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/605), thanks Ron).
+  **Show the plan** for a site-to-site IPsec tunnel now warns when a device already routes the
+  other site's networks through another interface, a WireGuard tunnel to the same site say, or
+  has them on one of its own interfaces. Their traffic can go that way instead of through the
+  tunnel. See [Site-to-site IPsec](network-services.md#site-to-site-ipsec).
+
+## 1.2.0-beta.47
+
+- **Tunnels on the topology map**
+  ([#627](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/627), thanks Ron).
+  Tunnels between your managed routers are drawn from their settings, dotted: IPsec, EoIP, GRE
+  and IPIP by their remote address, WireGuard by its endpoint or a single allowed address, and
+  the IPsec tunnels MikroTik Manager set up from end to end, through NAT. A policy-based IPsec
+  tunnel, which has no interface, now shows too. A tunnel is red and dashed when it's down, and
+  the **Tunnels** tick box above the map hides them all. See
+  [How links are found](topology.md#how-links-are-found).
+- **Pick a VLAN's color**
+  ([#590](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/590), thanks cybr4nx).
+  With **Port colors** on **VLANs**, click a VLAN's color beside the faceplate to choose another.
+  It changes for that VLAN on every device, and the **×** puts back the color it started with.
+  See [Port colors](devices.md#port-colors).
+
+## 1.2.0-beta.46
+
+- **An access point's radios and SSIDs**
+  ([#607](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/607)). A UniFi
+  access point read over SNMP now shows its radios on its page, with band, channel, transmit
+  power, clients and how busy the channel is, and each SSID with its clients on each band. A
+  graph shows its client count over time, and the **SNMP-connected** group on the Devices page
+  gets a **Clients** column. The model comes from Ubiquiti's own MIB. Over SNMP the access
+  point gives how many clients are on each SSID and band, not which ones. See
+  [SNMP devices](gateways.md).
+- SNMP devices that answer have their green status dot again, and the CPU and memory bars on
+  their page fill in. Both went missing in beta.45.
+
+## 1.2.0-beta.45
+
+- **SNMP devices, with roles, among your Devices**
+  ([#607](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/607), thanks
+  azizfayziev). What were Gateways are now SNMP devices, and each has a role: **Gateway**,
+  **Switch**, **Access point** or **Other**. They're listed in **Inventory → Devices**, in an
+  **SNMP-connected** group under your MikroTik gear in the same card, and in the collection
+  for their role (Gateways, Switches, Wireless APs). Add one with **Add device → SNMP device**;
+  a click opens its own page, with **Read now**, **Edit** and **Remove**. Only a gateway gets
+  the internet cloud on the map and becomes a client's way out, so an access point read over
+  SNMP is no longer drawn as the site's exit. Every role is monitored, drawn on the map with
+  its role's icon, can be placed on floor plans, and sends an alert when it stops answering and
+  again when it's back. A gateway's or switch's ARP table still fills in client addresses. A
+  device name shared by several devices in one site no longer matches any of them on the map.
+  Existing gateways keep the Gateway role. See [SNMP devices](gateways.md).
+- **IPsec through NAT to a DNS name**
+  ([#605](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/605), thanks Ron). A
+  policy-based tunnel whose starting end is behind NAT and known by a DNS name stopped on the
+  waiting MikroTik with "DNS can not be used with passive peer". That end now waits for any
+  address and the two ends know each other by name, while its firewall still takes IKE and ESP
+  only from the name's address. A router can wait for any address for one tunnel only. See
+  [Site-to-site IPsec](network-services.md#site-to-site-ipsec).
+- **A route filter rule the fields can't show stays as text**
+  ([#544](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/544), thanks Ron). A
+  rule with several if-blocks, or one that sets a comment, could lose those parts when you
+  switched it to **Fields**. **Fields** is now off for such a rule, with a note saying why, so
+  it's edited as text.
+- **Recent alerts from the top bar**
+  ([#624](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/624), thanks
+  hawkinslabdev). Fleet admins and operators can open the **Notifications** bell to see the
+  last ten alert deliveries without leaving the page, with **Show more** for a long message and
+  **View alert history** for the rest. See [Settings](navigation.md#settings).
+- **Settings lines up with the rest of the app**
+  ([#622](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/622), thanks
+  hawkinslabdev). The Settings panel uses the app's margins and keeps its width as you switch
+  sections, **Back to app** sits above the heading, each preference says what it changes, and
+  Alert History times are easier to read in Light mode.
+- The fix in [1.1.21](#1121): the ASN database download no longer hangs when the connection
+  drops.
+
+## 1.2.0-beta.44
+
+- **Tidier routing tables**
+  ([#606](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/606), thanks Ron). The
+  OSPF interface templates and neighbors and the BGP sessions no longer show RouterOS's internal
+  `.nextid` column, and yes/no settings read **yes** and **no** instead of true and false.
+
+## 1.2.0-beta.43
+
+- **Edit OSPF areas, and area ranges**
+  ([#606](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/606), thanks Ron). On
+  the **OSPF** sub-tab an area can now be edited as well as added and removed: its type
+  (**Normal**, **Stub** or **NSSA**), the default cost a stub or NSSA area is given, **No
+  summaries** for a totally stubby area, and a comment. **Area Ranges** are listed and can be
+  added, edited and removed: a prefix an area border router sums up into one route for the other
+  areas, or keeps out of them with **Advertise** off. All of it runs under Change Guard with
+  **Review changes**, and the forms check what you type as the server would. The tab's
+  interface templates, read under a name the page didn't use, show again. See
+  [OSPF areas and ranges](devices.md#ospf-areas-and-ranges).
+- **Address lists in zone rules**
+  ([#600](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/600), thanks Ron). A
+  zone pair's custom rule can match one of the router's address lists as its source or
+  destination: switch the box from **address** to **list**, and pick from the lists the router
+  has. A list can hold both families, so with **Also IPv6** on the rule goes in both tables. See
+  [Zones](devices.md#zones).
+- **Country lists write their notes on the router**
+  ([Discussion #85](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/85),
+  thanks Stanley). Each entry's comment is `mtm-geo:` and the first line of the list's **Notes**,
+  such as `mtm-geo: BG_SK`, instead of only `mtm-geo`. Changing the notes relabels the entries
+  already there at the next sync. See [Country and AS lists](geo-lists.md).
+- **Site-to-site tunnels stay in their sites**
+  ([#605](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/605), thanks Ron). The
+  IPsec and ZeroTier lists on **Tunnels & PPP** showed every tunnel whatever site was chosen;
+  now they show the ones with an end in it. Their **New tunnel** and **New network** forms offer
+  the devices of every site you can see, not only the chosen one's, since a tunnel joins two.
+- **Interface graphs at 7 and 30 days on a busy router**
+  ([#603](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/603), thanks Ron). On a
+  PPP concentrator, finding the busiest ports read every client session's counters, so a week or
+  a month took longer than the page waited and the **Interfaces** graphs vanished without a
+  word. Only the interfaces that can be picked are read now, a long range gets up to two
+  minutes, and the section says when it's still reading or couldn't read the traffic. Also in
+  1.1.20.
+- **The buttons on each Devices row show in dark mode**
+  ([#602](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/602)). **Sync**,
+  **Reboot**, **Edit** and **Delete** were drawn in the faintest text color, hard to see on the
+  dark theme. Also in 1.1.20.
+
+## 1.2.0-beta.42
+
+- **The connection path and the map go on to the internet.** Where a site has an SNMP
+  [gateway](gateways.md) and neighbour discovery shows it cabled to the top of the site, a
+  client's **Connection Path** goes past the spanning-tree root to the gateway, with the ports at
+  each end, and then to **Internet**. The topology map draws the internet as a cloud above the
+  gateway, joined by its WAN, red and dashed while the WAN is down; double-click it to open
+  **Gateways**. The WAN is the interface the gateway reports a public address on, and the ISP
+  that owns that address and its AS number come from the IP-to-ASN database that names traffic
+  destinations, so nothing is looked up online. A topology viewer account sees the ISP's name and
+  whether the WAN is up, not the address. See [Where the data comes from](clients.md#where-the-data-comes-from)
+  and [Layout](topology.md#layout).
+
+## 1.2.0-beta.41
+
+- **Lock the topology map.** The lock button with the map's zoom buttons, at the bottom left,
+  stops the map from moving: dragging doesn't pan it or move cards, the scroll wheel and a pinch
+  don't zoom, and the minimap doesn't move the view, so scrolling down the page past the map
+  leaves it alone. Clicking a card or a link still opens it, and the zoom and fit buttons still
+  work. The lock is remembered in your browser; **Connect Mode** unlocks it. See
+  [Arranging the map](topology.md#arranging-the-map).
+- **Pause alerts from the Topology page**
+  ([Discussion #589](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/589),
+  thanks Chillwifi-dev). The toolbar has the same **Pause alerts** as the Operations dashboard,
+  for the site in view, and reads **Manage alert pause** while it's on. The toolbar now wraps onto
+  a second line instead of running off the page. See
+  [Quick maintenance](alerting.md#quick-maintenance).
+
+## 1.2.0-beta.40
+
+- **Pause alerts moved to the Operations dashboard**
+  ([#601](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/601), thanks
+  hawkinslabdev). Quick maintenance is now **Pause alerts** among the quick actions under
+  **Dashboard → Operations**, naming the site it covers before you pick how long. While alerts
+  are paused it reads **Manage alert pause**, and the banner under the top bar still shows the
+  site, the end time and who turned it on, with **Turn off**. The top bar button is gone, so the
+  full search box fits on small screens again. See [Quick maintenance](alerting.md#quick-maintenance).
+- **PPPoE subscribers behind a managed CPE get their traffic**
+  ([Discussion #507](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/507),
+  thanks Chillwifi-dev). When the subscriber's CPE was itself a managed device, its PPPoE address
+  counted as the device's own, so the concentrator's flows for it were left out as router
+  traffic and the subscriber showed none. That address now belongs to the subscriber; only the
+  exporting router's own addresses are still left out.
+
+## 1.2.0-beta.39
+
+- **The Maintenance button is labelled while it's off**
+  ([Discussion #589](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/589),
+  thanks Chillwifi-dev). The top bar button now reads **Maintenance** in an outline when alerts
+  aren't paused, so it's easier to find next to the theme and docs icons, and turns amber while
+  maintenance is on. Phones still show just the wrench. See
+  [Quick maintenance](alerting.md#quick-maintenance).
+
+## 1.2.0-beta.38
+
+- **Floor plans.** Each site can have floors, opened with the floor plans button on its row
+  under **Inventory → Sites**. A floor is an uploaded PNG or JPEG of its plan, or a satellite
+  view. **Place gear** puts the site's devices, SNMP gateways, topology nodes, neighbours
+  discovery saw, and your own labels where they really are: drag them on, or pick one and click.
+  Pins show live status, and clicking a device opens it. Floors are kept in the database, so
+  they're the same in every browser and included in server backups. Satellite floors use your
+  own Mapbox or MapTiler key, set under **Settings → General → Satellite Imagery**. See
+  [Floor plans](sites.md#floor-plans).
+- **Top Talkers opens on the Traffic page**
+  ([#524](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/524), thanks
+  hawkinslabdev). Selecting a client shows what it did in the range on the same page: its
+  traffic over time, and its protocols, applications, destinations and names looked up.
+  **Open client** goes to its page. See [Traffic analytics](traffic.md).
+- **Settings stays on the left.** On a wide screen the Settings page was centered, while every
+  other page starts at the left.
+
+## 1.2.0-beta.37
+
+- **Gateways**, under **Devices**. Any brand's router or firewall set up as a client IP source
+  now has its own page, built from standard SNMP. It shows the maker, and the model, serial number
+  and software where the agent gives them, plus uptime, CPU, memory, temperatures and fans. Every
+  interface is listed with its traffic graph. One gateway serving several sites is shown and read
+  once. **Save SNMP walk** downloads everything it publishes, with addresses, names and the
+  community masked, to attach to an issue asking for deeper support for that make and model.
+  See [Gateways](gateways.md).
+- **IPv6 in IPAM.** Routers' IPv6 addresses and neighbors, and SNMP gateways' IPv6 tables, now
+  give IPv6 subnets and the addresses in use in each, beside IPv4. See [IPAM](ipam.md).
+- **Interface lists in firewall and NAT rules**
+  ([#600](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/600), thanks glassynet).
+  In and out interface can each be an interface or an interface list, with **Not** for RouterOS's
+  `!`, in filter rules and every NAT pattern. Rule summaries show the lists too.
+- **Client isolation across devices**
+  ([#590](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/590), thanks cybr4nx).
+  Under **Security & Access → Security → Client Isolation**, turn it on for a port tag, and every
+  port with that tag gets the same bridge horizon on every device, so clients reach the uplink but
+  not each other. See
+  [Client isolation](client-isolation.md).
+- **Country and AS address lists**
+  ([#594](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/594), thanks
+  FingerlessGlov3s). Fill a RouterOS address list with every range of the countries or AS numbers
+  you pick, kept current weekly, for use in firewall rules. MTM refuses a list that could lock it
+  out. See [Country and AS lists](geo-lists.md).
+- **SSH with a key you already have**
+  ([#562](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/562), thanks pglusenko).
+  Paste a private key and its passphrase on a device, or on a credential preset to share it. MTM
+  checks it before saving and stores it encrypted. See
+  [SSH keys](ssh-keys.md#a-key-you-already-have).
+- **Quick maintenance** ([Discussion #589](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/589),
+  thanks Chillwifi). A switch in the top bar pauses the alerts of the site in view for 30 minutes,
+  1 hour, 2 hours or until you turn it off, with a banner while it's on. See
+  [Alerting](alerting.md#quick-maintenance).
+
+## 1.2.0-beta.36
+
+- **IPAM**, under **Inventory**. Every IPv4 subnet MTM can see, from managed routers' own
+  addresses, from any router or firewall that answers standard SNMP (a client IP source), or
+  added by hand. Each subnet shows its VLAN, gateway, DHCP pools, usage, free ranges and the next
+  free address, and lists every address in use: the gateway, managed devices and clients.
+  Static DHCP leases on managed routers are kept as reservations, and MTM flags one that changes
+  or disappears on the router. You can reserve addresses in MTM too, and create the static lease
+  on the router from the same dialog. It also flags addresses used by two devices, overlapping
+  subnets and nearly full DHCP pools, and groups client addresses outside any subnet so each group
+  can become one. See [IPAM](ipam.md).
+
+## 1.2.0-beta.35
+
+- **Kubernetes and a Helm chart** ([#513](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/513),
+  [#599](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/599), thanks judahrand).
+  Reference manifests and a Helm chart run the frontend and backend on Kubernetes behind a
+  Gateway API route, with PostgreSQL, Redis and InfluxDB of your own. The chart is published at
+  `oci://ghcr.io/2gt-media-group-llc/charts/mikrotik-manager`, with a new static
+  `mikrotik-manager-frontend` image beside the backend. Compose installs are unchanged. See
+  [Kubernetes](kubernetes.md).
+- **Headings in title case.** The **Security & Access** menu section and some 35 card and dialog
+  headings that were in sentence case now match the rest.
+
+## 1.2.0-beta.34
+
+- **A new Settings page** ([#597](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/597),
+  thanks hawkinslabdev). Settings has its own sidebar, grouped by task (My Account, Access &
+  Security, Fleet, Platform), with one panel per page and a section picker on phones. Some
+  sections have shorter names: **Users**, **Login Limits**, **DNS Logs**, **Change Control**,
+  **General** and **Server Backup**. **Dark Site Mode** is now **Local-Only Mode**. Links to a
+  section (`?tab=…`) still work. [Finding pages](navigation.md) shows where each moved.
+- **PPPoE subscribers are clients**
+  ([Discussion #507](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/507),
+  thanks Chillwifi). On a PPPoE concentrator the subscribers have no ARP entries, so none of them
+  were clients and all their traffic went to **Unattributed (local)**. Each connected subscriber
+  is now a client by user name, shown as **PPPoE**, and their traffic is booked to them. See
+  [VPN users](clients.md#vpn-users).
+
+## 1.2.0-beta.33
+
+- **Alert channels per alert type**
+  ([Discussion #589](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/589),
+  thanks Chillwifi). Beside **Sites**, a channel can take every alert type or only the ones you
+  tick, so one bot can serve your team's chat with everything and a customer's chat with just
+  devices going offline and tunnels down. See
+  [Channels per alert type](alerting.md#channels-per-alert-type).
+- **Firmware checks wait for the router's answer**
+  ([#586](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/586)). A router slow to
+  hear back from MikroTik showed as **Not known** though an update was out. Also in 1.1.19.
+
+## 1.2.0-beta.32
+
+- **Port colors** ([#590](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/590)).
+  Above the faceplate on a device's **Ports** tab, choose **Off**, **Tags** or **VLANs** to light
+  a strip under each port, like Etherlighting. **VLANs** shows each port's native VLAN, with a
+  tick per tagged VLAN; each VLAN has the same color on every device. **Tags** shows port tags:
+  named colors you put on ports with **Tags…**, kept in MikroTik Manager and never sent to the
+  router. Set per device, off to start with. See [Port colors](devices.md#port-colors).
+- **Channel Usage counts every SSID's clients**
+  ([Discussion #85](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/85),
+  thanks Stanley). An access point with two SSIDs on one radio showed only the first one's
+  clients. Also in 1.1.18.
+- "Colour" is now spelled "color" throughout, as the rest of MikroTik Manager is in US English.
+
+## 1.2.0-beta.31
+
+- **Change several firewall rules at once**
+  ([#591](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/591)). Tick filter rules
+  on the **Firewall** tab, then enable, disable, delete, move or comment them together. A move
+  keeps their order. Each action is one change under Change Guard, with **Review changes** for
+  moves and comments. See [Several firewall rules at once](devices.md#several-firewall-rules-at-once).
+- **Add switch VLAN on CRS1xx/2xx switches**
+  ([#592](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/592)). On a CRS112 and
+  its kin, a new switch chip VLAN had no ports to tick, so it couldn't be saved. Every switch
+  port is listed now. Also in 1.1.17.
+- **Bridge VLANs on switch-chip devices**
+  ([#593](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/593)). **Add VLAN** and
+  **Copy from Switch** are back where the switch chip keeps its own VLAN table, with a note that
+  the CPU switches them there. Also in 1.1.17.
+
+## 1.2.0-beta.30
+
+- **A new sidebar** ([#588](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/588),
+  thanks hawkinslabdev). The same pages, grouped under **Monitor**, **Inventory**,
+  **Connectivity**, **Security & Access** and **Operations**. Credentials and Certificates are
+  now under Security & Access, and Sites under Inventory. [Finding pages](navigation.md) maps
+  every page to its place.
+- **Readings on the device Overview charts**
+  ([#587](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/587), thanks
+  hawkinslabdev). Hover over, tap or arrow through the CPU Load and Memory charts to see each
+  five-minute reading and its time. Click a reading to open **Graphs** with that time marked on
+  every chart, and click a card's title to open its graph.
+- **Alert channels per site**
+  ([Discussion #589](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/589)).
+  A channel can be limited to chosen sites, so each branch's team gets only its own alerts, for
+  example in its own Telegram chat on the same bot. Alerts about the manager as a whole go to
+  channels set to every alert. See [Channels per site](alerting.md#channels-per-site).
+
+## 1.2.0-beta.29
+
+- **2 4 6 on the faceplate's top row**
+  ([#582](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/582)), with port 1 at the
+  bottom left as on MikroTik's switches. Only a few models were drawn that way; now every switch
+  is. **top row** in the faceplate header still changes it. Also in 1.1.16.
+
+## 1.2.0-beta.28
+
+- **The switch faceplate is drawn like the unit, scaled to fit**
+  ([#582](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/582)). The ports are laid
+  out on one line as on the front panel (Ethernet in two rows, 24 over 24 on a 48-port switch,
+  then the SFP and QSFP cages) and the whole faceplate shrinks to fit the page instead of
+  wrapping. The header shows the size, such as **Fit to width (80%)**. The spacing between ports
+  is tighter too. See [Ports and the faceplate](devices.md#ports-and-the-faceplate).
+- **CRS354:** the CRS354-48G gets the same built-in layout as the 48P (2 4 6 on top, SFP+ in
+  pairs, QSFP+ stacked), and ether49, the management port, is shown on its own under **MGMT**.
+- **QSFP cages:** an empty cage is drawn as one port, named Q1, Q2 and so on, rather than four
+  lanes; the lanes show once a breakout cable links. The cages share one heading and line up with
+  the rows of ports beside them.
+- **Port Info shows the port's name and comment**, and its factory name if it was renamed.
+
+## 1.2.0-beta.27
+
+- **Device Overview cards** ([#585](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/585),
+  from hawkinslabdev). **CPU Load** and **Memory** show a graph of the last hour (five-minute
+  peaks) under the reading, **Uptime** is shorter and shows when the device last booted, and
+  **Version** lists RouterOS and RouterBOOT separately.
+- **Dashboard card titles open their pages**
+  ([#584](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/584), from hawkinslabdev).
+  **Top Talkers** opens Traffic, **Activity** opens Events with the same severities ticked, and
+  **Connected Clients**, **Devices**, **Mix**, **Locations**, **Capacity & Health**, **Security
+  Posture** and **Fleet** open theirs.
+- **Create a tag from the tag picker**
+  ([#583](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/583), from hawkinslabdev).
+  With no tags yet, the device tag picker and the bulk tag bar link to **Settings → Tags** for
+  fleet admins.
+- **Site Wi-Fi: Networks and Radio settings side by side** on a wide screen, instead of a short
+  list above a long card.
+- The fixes in 1.1.15: **Not known** on the Firmware page and cancelling a rollout stops a
+  download in progress ([#586](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/586)).
+
+## 1.2.0-beta.26
+
+- **A port's VLANs in Port Info**
+  ([#582](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/582)). Selecting a
+  bridge port now shows, under its link details, whether it's access or trunk, the VLAN untagged
+  traffic goes into, and the VLANs it carries tagged, with their names. See
+  [Ports and the faceplate](devices.md#ports-and-the-faceplate).
+- **Roaming between standalone APs in Site Wi-Fi.** RouterOS hands a client from one AP to
+  another (fast roaming, 802.11r; AP suggestions, 802.11k/v) only when one router manages all
+  the APs, as CAPsMAN does. For APs that each run on their own, **Radio settings** now has what
+  does work: **Disconnect clients with a weak signal** (an access-list rule per network that drops
+  a client once when it stays below the level for 10 seconds, so it joins a nearer AP; a client
+  that can only hear one AP rejoins it), **Move dual-band clients to 5 GHz**, **2.4 GHz channel:
+  spread the APs over 1, 6 and 11**, and **Avoid radar (DFS) channels**. See
+  [Roaming](site-wifi.md#roaming).
+- **Roaming options in CAPsMAN setup** (wifi package). **Fast roaming (802.11r)** and **Suggest
+  a better AP (802.11k/v)**, with the signal to suggest a move at, are on for new setups; **Move
+  dual-band clients to 5 GHz** is there to turn on. An existing setup shows what its configuration
+  has. Legacy CAPsMAN has none of these and says so. See
+  [Roaming between APs](capsman.md#roaming-between-aps).
+- **More Site Wi-Fi options for older devices.** Security can be WPA, WPA/WPA2, WPA2, WPA2/WPA3 or
+  WPA3 (legacy wireless refuses WPA3), and **Radio settings** sets the channel width per band on
+  every AP radio carrying the site's networks. A width a radio can't do is left alone with a note.
+- **The radio and SSID editors offer only values RouterOS takes.** The Radios tab and Wireless
+  Settings offered widths, bands and modes the wifi or legacy package doesn't have; 80 MHz on a
+  2.4 GHz radio was accepted and left it off the air ("no available channels"). Both now list,
+  per package and per radio, only what that radio can do, show the configured value rather than
+  the running one, and the manager refuses a width or band the radio's own capability list
+  doesn't have. A virtual SSID no longer offers a band, frequency or width: RouterOS takes them
+  there and ignores them, so the editors say to set them on the radio. Bulk deploy now puts the
+  SSID on each matching radio. See [Radios and SSIDs](wireless.md#radios-and-ssids).
+
+## 1.2.0-beta.25
+
+- **Timed changes: a port's VLAN change that changes back by itself**
+  ([#580](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/580)). In the port
+  editor, tick **Change back at a set time** and pick when. The manager adds a one-time
+  scheduler entry and script to the switch, which put back only what the change touched (the
+  port's PVID, frame admission and VLAN memberships) at that time, even if the manager is down.
+  The new **Timed Changes** page, under Operations, lists them, lets you change the time, cancel
+  or change back now, and afterwards checks the port is back as it was. A new **Timed change
+  failed** alert says when one didn't run or didn't put everything back. See
+  [Timed changes](devices.md#timed-changes).
+- **Topology links to RouterOS 6 routers over LLDP**
+  ([Discussion #507](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/507)).
+  RouterOS 6 doesn't say which protocol found a neighbour, so every one counted as MNDP, and a
+  v6 CPE in router mode (no bridge, so no spanning tree) got no link. A v6 neighbour with
+  system capabilities or a system description, which only LLDP fills in, now counts as LLDP.
+
+## 1.2.0-beta.24
+
+- **Sign in a TV or wall screen without typing a password**
+  ([#581](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/581)). On the screen,
+  choose **Sign in a TV or wall screen** on the sign-in page; it shows a code. In **Settings →
+  Users & Roles**, **Pair a display**, enter the code and pick a viewer account. The screen signs
+  in read-only, whatever the account's role, and renews its session itself, so it stays signed in.
+  The new **Sign out everywhere** button on an account ends every session it has, displays
+  included. See [Displays](configuration.md#displays-tv-and-wall-screens).
+- **IPv6 rules in Configure Firewall Monitoring**
+  ([#565](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/565)). The dialog on
+  Firewall Logs only listed the IPv4 filter rules; an **IPv4 / IPv6** switch now picks the table,
+  so logging can be turned on for IPv6 rules too.
+- **VLANs RouterOS added itself are marked**
+  ([#579](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/579)). The **VLANs** tab
+  labels a dynamic VLAN with what added it, as WinBox does: **MVRP** for one a neighbour
+  registered, **PVID** for one made for a port's PVID.
+- **A port can take a VLAN the switch doesn't have yet**
+  ([#579](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/579)). With MVRP a VLAN
+  only reaches a switch once some port uses it, so the Access and Native VLAN lists couldn't offer
+  it. Both now have **Other VLAN ID…**; saving adds the VLAN to the bridge. The port editor also
+  showed "{what}" in its native VLAN hint instead of "port" or "bond".
+- Dependencies: axios 1.22.0, vite 8.4.1, bullmq 6.7.12, nodemailer 10.6.3, eslint 10.16.0 and
+  other small updates (Dependabot #568–#578).
+
+## 1.2.0-beta.23
+
+- **Topology cards no longer land on top of each other.** A card without a place saved by hand
+  goes where the layout puts it next to its parent, but nothing checked whether a card arranged
+  by hand was already there. Once the map changed (neighbours hidden by **Network gear only**, or
+  shown again, or a device added) a card could cover another one exactly, so an access point
+  looked missing. Such a card now moves along its row to the nearest free place; cards you
+  arranged stay where you put them.
+- **Root port lines all flow up.** The moving dashes on a switch's uplink ran from whichever end
+  happened to be stored first, so some flowed down, away from the root bridge. They now all
+  flow from the switch with the root port towards the root.
+
 ## 1.2.0-beta.22
 
 - **Fields you can't change look it.** A locked or disabled field had the same fill as one you
@@ -65,7 +790,7 @@
 ## 1.2.0-beta.18
 
 - **Bonds: VLANs on the bond, not its members.** The bond is the bridge port, so that's where its
-  VLANs go. On the faceplate each bond has its own colour, shading its member ports (SFP and QSFP
+  VLANs go. On the faceplate each bond has its own color, shading its member ports (SFP and QSFP
   too, not only copper), the bond tile and its tags in the port table, with a legend above.
   Configuring a member port says which bond it's in and opens the bond instead of offering VLAN
   settings. The bond's own dialogs, edit and create, have the same access and trunk settings as a
@@ -436,6 +1161,162 @@ rc.19), and now the stable line on `main` and the `:latest` images
 1.0 ended with 1.0.46: it gets no more updates, security fixes included, so update to 1.1
 ([Upgrading from 1.0](#upgrading-from-10)).
 
+## 1.1.28
+
+- **The topology map's arrangement saves with By VLAN on.** A VLAN chip's name has spaces in it,
+  and the server refused the whole save while one was on screen, so cards moved then went back
+  on the next visit.
+
+## 1.1.27
+
+- **A client that moved to another subnet shows at its current address and port**
+  ([#646](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/646), thanks ebs-10). A client with a DHCP reservation in two subnets keeps
+  both leases bound until the old one expires, and a switch keeps the old VLAN's host table
+  entry until it ages out. Clients and the map took whichever came last in each list, so a
+  moved client could show its old address for the rest of the lease, and sit on its old port or
+  on a switch's uplink. They now use the lease the router has live in ARP (else the one seen
+  most recently), and the host table entry in the VLAN the client is live in.
+
+## 1.1.26
+
+- **The map puts clients on the same device as the Clients page**
+  ([#646](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/646), thanks ebs-10). A client seen by several devices could sit under a
+  downstream switch on the map while the Clients page showed the right router. The map missed
+  some uplinks (bonds whose member ports carry LLDP, links reported only from the far end) and
+  then picked whichever device had seen the client most recently. It now uses the Clients page's
+  rules.
+- **A cable reported by LLDP at one end and CDP at the other is drawn once**
+  ([#647](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/647), thanks Vaso73). The two reports of the same cable showed as two lines when
+  the ends used different discovery protocols.
+
+## 1.1.25
+
+- **A scheduled backup runs after its time is moved**
+  ([#641](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/641), thanks ebs-10). A scheduled run within an hour of the last one was
+  skipped without a word, even after a restart, so moving the time a few minutes ahead to test it
+  did nothing. Each scheduled time now runs, and a device whose scheduled backup fails is logged
+  with the reason.
+
+## 1.1.24
+
+- **Discovered devices at a new site can be added when another site uses the same addresses**
+  ([#640](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/640), thanks dougoman-afk). Sites behind their own jump hosts often reuse the same
+  private addressing, and a new site's discovered devices were marked as already managed, as
+  another site's devices at the same address, so they couldn't be adopted or added with **Try
+  All**. An address or name now only matches a managed device in the same site or behind the
+  same jump host; a MAC still matches anywhere.
+
+## 1.1.23
+
+- **An idle wifi radio shows as running**
+  ([#634](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/634), thanks hoga2443). With the wifi package, RouterOS only marks a radio running
+  while a client is connected, so a radio on the air with nobody on it showed **Enabled, not
+  running**. Whether the radio is inactive decides now.
+- **Long addresses stay inside their box on the map**
+  ([#635](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/635), thanks revellion). An IPv6 address too long for a device's box is shortened in
+  the middle, keeping the network and the host, with the whole address on hover.
+
+## 1.1.22
+
+- **Viewers no longer see BGP, OSPF and tunnel keys.** BGP's TCP MD5 key, OSPF's
+  authentication key and the IPsec secret on EoIP, GRE, IPIP and L2TP tunnels were shown in
+  full to viewers and read-only API tokens. They're now masked for them, as passwords are.
+  If someone you don't trust with them has a viewer account, consider changing those keys.
+- **Adopting a device onto a management VLAN no longer cuts off management**
+  ([#633](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/633), thanks ebs-10). The new VLAN interface wasn't in the LAN interface list, so
+  the factory firewall dropped everything but ping on it. It now joins the same lists as the
+  bridge. See [Addressing](adoption.md#addressing).
+
+## 1.1.21
+
+- **The ASN database download no longer hangs when the connection drops**
+  ([#623](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/pull/623), thanks
+  ofri-peretz). If the download server dropped the connection partway through, the download
+  never finished or failed: the status never said it failed, and a partial file stayed behind.
+  It now fails the way other download errors do, and the partial file is removed.
+
+## 1.1.20
+
+- **Interface graphs at 7 and 30 days on a busy router**
+  ([#603](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/603), thanks Ron). On a
+  PPP concentrator, finding the busiest ports read the counters of every client session, so a
+  week or a month took longer than the page waited and the **Interfaces** graphs vanished
+  without a word. Only the interfaces that can be picked are read now, a long range gets up to
+  two minutes, and the section says when it's still reading or couldn't read the traffic.
+- **The buttons on each Devices row show in dark mode**
+  ([#602](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/602)). **Sync**,
+  **Reboot**, **Edit** and **Delete** were drawn in the faintest text color, hard to see on the
+  dark theme. They're brighter now.
+
+## 1.1.19
+
+- **Firmware checks wait for the router's answer**
+  ([#586](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/586)). The result of a
+  check for updates was read 3 seconds after asking. A router that hadn't heard back from
+  MikroTik yet had no version to give, and showed as **Not known** though an update was out. The
+  result is now read once the router has it, for up to 20 seconds.
+
+## 1.1.18
+
+- **Channel Usage counts every SSID's clients**
+  ([Discussion #85](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/85),
+  thanks Stanley). A radio's other SSIDs were left out of the count, so an access point with two
+  SSIDs on one radio showed only the first one's clients. It now matches the Clients column on
+  Wireless.
+
+## 1.1.17
+
+- **Add switch VLAN on CRS1xx/2xx switches**
+  ([#592](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/592)). On a CRS112 and
+  its kin, a new switch chip VLAN had no ports to tick, so it couldn't be saved, and saving would
+  have failed anyway. Every switch port is listed now. Tagging on these chips is still set in
+  WinBox.
+- **Bridge VLANs on switch-chip devices**
+  ([#593](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/593)). **Add VLAN** and
+  **Copy from Switch** were hidden where the switch chip keeps its own VLAN table. They're back:
+  RouterOS allows bridge VLANs there, switched by the CPU.
+
+## 1.1.16
+
+- **2 4 6 on the faceplate's top row**
+  ([#582](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/582)). MikroTik switches
+  have the even ports on top and port 1 at the bottom left, but only two models were drawn that
+  way. Every switch now is; **top row** in the faceplate header still changes it.
+- **An empty QSFP cage is one port**
+  ([#582](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/582)). An empty QSFP+
+  or QSFP28 cage was drawn as its four lanes. It's now one port, its first lane, as a 40G or
+  100G module uses; the lanes show once a breakout cable links on any of them.
+
+## 1.1.15
+
+- **Firmware: "Not known" instead of "Up to date"**
+  ([#586](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/586)). A device whose
+  own update check reported no newest version, such as an x86 router without internet access,
+  showed **Up to date**. **Fleet Versions** now says **Not known**, doesn't count it as up to date
+  or hide it, and the device's **Firmware** tab says why it may be out of date.
+- **Cancelling a rollout stops a download in progress**
+  ([#586](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/586)). Cancel only
+  stopped before the next device, so a device still downloading finished the download and was
+  rebooted into it, while the page said cancelled; after leaving the page and coming back, Cancel
+  was offered again. The download is now stopped on the device, which isn't rebooted and stays on
+  its version, and the page says **Cancelling** until the rollout has stopped. A device already
+  rebooting into its new version still finishes first. See
+  [Scheduling and cancelling](firmware.md#scheduling-and-cancelling).
+
+## 1.1.14
+
+- **The radio and SSID editors offer only values RouterOS takes.** The Radios tab and Wireless
+  Settings offered widths, bands and modes the wifi or legacy package doesn't have; 80 MHz on a
+  2.4 GHz radio was accepted and left it off the air ("no available channels"), with every
+  2.4 GHz SSID on it. Both editors now list, per package and per radio, only what that radio can
+  do, and show the configured value rather than the running one. The manager also refuses a width
+  or band the radio's own capability list doesn't have.
+- **No band, frequency or width on a virtual SSID.** RouterOS takes them there and ignores them
+  (the SSID runs at its radio's), so the editors leave them out and say to set them on the radio.
+- **Bulk deploy puts the SSID on each matching radio**, instead of sending none. A cleared
+  frequency or width is now unset on the wifi package, and the country is spelled the way each
+  package takes it. See [Radios and SSIDs](wireless.md#radios-and-ssids).
+
 ## 1.1.13
 
 - **Firewall Logs: an interface with "proto" in its name.** A line from an interface called,
@@ -597,12 +1478,12 @@ here; the release candidate and beta entries below have every change, release by
 
 - Firewall Logs opens grouped: one line per device, rule, interfaces, protocol and port, with
   counts. **Raw** shows every line.
-- It reads in zones, with zones as coloured badges, and filters **From any zone** and **To any
+- It reads in zones, with zones as colored badges, and filters **From any zone** and **To any
   zone**.
 - A period (1 hour to 30 days), an **All rules** filter for one rule's lines, and **Hide rules**
   for everything but the rules you pick.
-- An **Application** column naming the service behind each port, with row colours for DHCP and
-  multicast. Port names, ranges and colours are set under **Settings → Firewall Logs**.
+- An **Application** column naming the service behind each port, with row colors for DHCP and
+  multicast. Port names, ranges and colors are set under **Settings → Firewall Logs**.
 - **Resolve names** shows client hostnames and reverse DNS in place of addresses.
 - The Firewall tab can show only the rules that log.
 - **Sessions**: one row per connection from NetFlow, with the client, server, NAT, bytes each way
@@ -727,7 +1608,7 @@ here; the release candidate and beta entries below have every change, release by
 - **Let's Encrypt** certificates for the manager ([Let's Encrypt](configuration.md#lets-encrypt-acme)).
 - **12- or 24-hour time**, as a fleet default and per account
   ([Time display](configuration.md#time-display)).
-- **Appearance**: a System theme that follows your computer, seven accent colours or your own,
+- **Appearance**: a System theme that follows your computer, seven accent colors or your own,
   and Midnight dark surfaces ([Appearance](configuration.md#appearance)).
 - Source builds behind a network proxy (`HTTPS_PROXY`).
 - Settings tabs can be linked to and stay put on reload.
@@ -742,6 +1623,13 @@ here; the release candidate and beta entries below have every change, release by
 - Device Logs and Firewall events open quickly on large log tables.
 - New major versions underneath: Express 5, BullMQ, openid-client 6, recharts 3, zustand 5 and
   TypeScript 6, and property-based fuzz tests on code that reads outside input.
+
+**Kubernetes** ([Kubernetes](kubernetes.md))
+
+- Reference manifests for the frontend and backend Deployments, persistent claims, and an
+  Envoy Gateway route with explicit timeouts.
+- `BACKEND_TRUSTED_PROXIES` lets the API believe a Gateway's forwarded client address and
+  scheme. Compose is unchanged: its nginx container still serves the SPA and proxies the API.
 
 ### Changes you may notice
 
@@ -811,7 +1699,7 @@ beta, sent a fix or reported a problem:
 - [@pimlie](https://github.com/pimlie): topology links from OSPF, and security reports.
 - [@dlemery](https://github.com/dlemery): editing the IPv6 firewall.
 - [@rvanderwouw](https://github.com/rvanderwouw): VLAN interfaces on the VLANs tab.
-- [@kraken-XIV](https://github.com/kraken-XIV): the System theme and accent colours.
+- [@kraken-XIV](https://github.com/kraken-XIV): the System theme and accent colors.
 - [@simonkrebsd3](https://github.com/simonkrebsd3): brute-force protection.
 - [@kamils777](https://github.com/kamils777): the Configuration changed alert's diff.
 - [@HectorUrrea24](https://github.com/HectorUrrea24) (Hector): PPP users and sessions.
@@ -1136,10 +2024,10 @@ update as soon as you can.
 ## 1.1.0-beta.65
 
 - **Chart text you couldn't read.** A client's Signal Strength chart drew its Excellent, Good
-  and Fair names over bars of the same colour; they sit beside the chart now. Every chart was
+  and Fair names over bars of the same color; they sit beside the chart now. Every chart was
   then checked in light, dark and Midnight: axis text is the theme's muted ink throughout,
   tooltips follow the theme, a client's traffic tooltips say Download and Upload again, RF Health
-  numbers are dark where white didn't read, and the roaming timeline shows signal as a coloured
+  numbers are dark where white didn't read, and the roaming timeline shows signal as a colored
   dot. Also in 1.0.22. Thanks to Stanley
   ([Discussion #85](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/85)).
 
@@ -1148,7 +2036,7 @@ update as soon as you can.
 - **Port ranges in port names.** Under **Settings → Firewall Logs**, a port name can cover a
   range such as `5000-5100`, for TCP, UDP or both. It names every port in it in the Firewall Logs
   Application column and in Traffic; a single port listed too keeps its own name. See
-  [Firewall Logs](firewall-events.md#application-and-row-colours). Thanks to Ron
+  [Firewall Logs](firewall-events.md#application-and-row-colors). Thanks to Ron
   ([#415](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/415)).
 - **The only device is chosen for you.** On DHCP, DNS and NTP under Network Services, a site or
   group with one device opens on that device rather than asking you to choose it. Thanks to Ron
@@ -1189,7 +2077,7 @@ update as soon as you can.
   24-hour view doesn't read as missing traffic.
 - **AdGuard Home as a Home Assistant add-on**: how to set its port, and why its **ssl** option
   without certificates stops the add-on, DNS included. See
-  [Traffic](traffic.md#names-looked-up-adguard-home-and-pi-hole).
+  [Traffic](traffic.md#names-looked-up-adguard-home-pi-hole-and-technitium).
 
 ## 1.1.0-beta.60
 
@@ -1274,12 +2162,12 @@ you can.
 
 ## 1.1.0-beta.56
 
-- **Firewall Logs: an Application column, and colours for DHCP and multicast**
+- **Firewall Logs: an Application column, and colors for DHCP and multicast**
   ([#415](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/415)). Each line names
   the service behind its port (443 HTTPS, 587 SUBMISSION, 8291 WINBOX) from a built-in list based
-  on `/etc/services`. DHCP lines and multicast/broadcast lines are tinted. Change the colours and
+  on `/etc/services`. DHCP lines and multicast/broadcast lines are tinted. Change the colors and
   add or rename ports under **Settings**, **Firewall Logs**
-  ([how](firewall-events.md#application-and-row-colours)). Thanks to Ron.
+  ([how](firewall-events.md#application-and-row-colors)). Thanks to Ron.
 - **Bridges: Q-in-Q and MVRP**
   ([#449](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/449)). A bridge's VLAN tag
   type (0x8100, the 802.1ad 0x88a8, or 0x9100) and MVRP, a port's tag stacking and MVRP applicant
@@ -1431,8 +2319,8 @@ you can.
 
 - **Firewall Logs looks more like Ron's mockup** in
   [#415](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/415): zones show as
-  coloured badges (untrust/WAN red, trust/LAN green, DMZ/guest amber, Router grey, any other zone
-  its own colour), each action has an icon, and the pager has page numbers with "Showing 1–100 of
+  colored badges (untrust/WAN red, trust/LAN green, DMZ/guest amber, Router grey, any other zone
+  its own color), each action has an icon, and the pager has page numbers with "Showing 1–100 of
   N". See [Zones](firewall-events.md#zones).
 - **NAT rules can name the WAN interface**, from Ron's request in
   [#440](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/440). The Custom pattern
@@ -1656,7 +2544,7 @@ data stays as it is.
 - **Drawn ports** on the Ports tab, from Ron's mockup in
   [#412](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/412): RJ45 jacks, SFP cages,
   QSFP28 and QSFP-DD cages, and broken-out cages as their lanes in one cage outline, with link and
-  activity lights. Up ports take your accent colour. **Settings → General → Appearance → Faceplate
+  activity lights. Up ports take your accent color. **Settings → General → Appearance → Faceplate
   ports → Tiles** brings back the old squares ([Appearance](configuration.md#appearance)).
 - Broken-out QSFP lanes are labelled `1/1`, `1/2` and so on again, rather than `qsfp`.
 - The faceplate's ports-per-row choice is remembered for each device, in this browser. A device
@@ -1683,7 +2571,7 @@ data stays as it is.
 ## 1.1.0-beta.31
 
 - **Appearance**: a **System** theme that follows your computer's light or dark setting, seven
-  accent colours or your own, and **Midnight** dark surfaces, under Settings → General, from
+  accent colors or your own, and **Midnight** dark surfaces, under Settings → General, from
   [@kraken-XIV](https://github.com/kraken-XIV)'s proposal in
   [#329](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/329)
   ([Appearance](configuration.md#appearance)). Blue on Slate looks exactly as before.
@@ -1699,7 +2587,7 @@ data stays as it is.
 - **Graphs**: VRRP interfaces are left out of the busiest pick (their traffic is already counted on
   the VLAN and bond under them), and a PPPoE client's utilisation uses its port's speed
   ([#402](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/402)).
-- **Topology**: a link coloured by hand still turns red when it goes down or is blocked
+- **Topology**: a link colored by hand still turns red when it goes down or is blocked
   ([#403](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/issues/403)).
 - From 1.0.7: stale Change Guard restore points are cleared from devices, Postgres gets 256 MB of
   shared memory, and `minimatch` is updated in the build tooling.
@@ -1987,7 +2875,7 @@ count ([Backing up every device](backups.md#backing-up-every-device)).
 - Memory moves a device up only when it's 75 % or more **and** at least 10 points above that
   device's own lowest in the last 7 days. Access points such as the wAP ax sit near 90 % all
   week; they no longer fill the card and push the busy routers off it, and memory that climbs
-  (a leak) still comes first. High memory is still coloured, and its hover says which it is.
+  (a leak) still comes first. High memory is still colored, and its hover says which it is.
 - The shared name prefix is worked out from the rows on show, so one differently named device
   further down the list (an out-of-band `99-SITE-MGMT`) no longer stops `01-SITE-` being hidden.
 - Faster. The 14-day baselines behind the "unusual for this hour" insights were read again on
@@ -2414,8 +3302,8 @@ Released on Friday 20 November 2026. A security fix; update soon if you use per-
 - **Accounts limited to some sites saw, and could rearrange, other sites' parts of the map**
   ([GHSA-97cq-mgp7-9p5f](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/security/advisories/GHSA-97cq-mgp7-9p5f)). The discovered-devices list showed neighbours
   heard anywhere in the fleet, with their addresses and the names of devices managed in other
-  sites, and the topology map sent every site's hidden links, positions and link colours. An
-  operator in one site could also move, recolour, hide or show links on another site's map. A
+  sites, and the topology map sent every site's hidden links, positions and link colors. An
+  operator in one site could also move, recolor, hide or show links on another site's map. A
   site-limited account now sees only what its own sites' devices heard and its own part of the
   saved map, and changes it only where it's an operator or admin. No device logins or settings
   were exposed. Found in the 1.1 security review.
@@ -2516,17 +3404,17 @@ Released on Thursday 19 November 2026.
 Released on Wednesday 18 November 2026.
 
 - **Chart text you couldn't read.** A client's Signal Strength chart drew its Excellent, Good
-  and Fair names in green and amber over bars of the same colour; they now sit beside the chart.
+  and Fair names in green and amber over bars of the same color; they now sit beside the chart.
   Thanks to Stanley ([Discussion #85](https://github.com/2GT-Media-Group-LLC/mikrotik-manager/discussions/85)).
   Going through every chart in light and dark mode found more, also fixed:
     - Axis numbers and titles were a faint grey on the dark theme. They now use the theme's
-      muted text colour everywhere.
+      muted text color everywhere.
     - Tooltips on the client page, Hardware, a port's packets and Radios were always dark, or
       had no background. They follow the theme now.
     - A client's traffic tooltips had lost the words Download and Upload.
     - RF Health on the Wireless page put white numbers on bright green, lime and amber. They're
       dark where that reads better, and empty retry tiles no longer show light grey in dark mode.
-    - The roaming timeline wrote signal values in those same bright colours; the colour is a dot
+    - The roaming timeline wrote signal values in those same bright colors; the color is a dot
       beside the value now.
     - The Dashboard's Connected Clients times fell back to a serif font.
 

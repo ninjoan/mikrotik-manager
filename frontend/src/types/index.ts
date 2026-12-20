@@ -17,6 +17,8 @@ export interface User {
   siteRoles?: Record<string, UserRole>;
   /** This session's account sees only the topology map (D85). */
   topologyOnly?: boolean;
+  /** This session is a display signed in by pairing: read-only, renews itself (#581). */
+  display?: boolean;
   /** In Settings → Users: the account is a topology viewer (D85). */
   topology_only?: boolean;
 }
@@ -56,6 +58,27 @@ export interface PortVlanConfig {
   replace_tagged?: boolean;
   /** Trunk only: drop untagged frames rather than put them in the PVID's VLAN. */
   tagged_only?: boolean;
+  /** A timed change (#580): the switch changes the port back by itself at this time (ISO). */
+  revert_at?: string;
+}
+
+/** A port change the switch puts back by itself at a set time (#580). */
+export interface TimedChange {
+  id: number;
+  device_id: number;
+  device_name: string;
+  site_id: number | null;
+  site_name: string | null;
+  kind: string;
+  port: string;
+  summary: string;
+  revert_at: string;
+  status: 'scheduled' | 'done' | 'failed' | 'missed' | 'cancelled' | 'removed';
+  message: string | null;
+  created_by: string | null;
+  created_at: string;
+  checked_at: string | null;
+  finished_at: string | null;
 }
 
 export type DeviceStatus = 'online' | 'offline' | 'unknown';
@@ -93,6 +116,8 @@ export interface Device {
   api_username: string;
   ssh_port?: number;
   ssh_username?: string;
+  /** The fingerprint of an SSH key brought for it (#562); the key itself never leaves the server. */
+  ssh_key_fingerprint?: string | null;
   model?: string;
   serial_number?: string;
   firmware_version?: string;
@@ -294,8 +319,13 @@ export interface DeviceEvent {
 export interface Client {
   id: number;
   device_id: number;
-  /** 'snmp' when the address came from a gateway's ARP table (Client IP sources). */
+  /**
+   * Where a filled-in address came from: 'snmp' (a gateway's ARP table),
+   * 'firewall' (its API, #595) or 'unifi' (a UniFi console). Null: a MikroTik's own.
+   */
   ip_source?: string | null;
+  /** Where a UniFi console sees it (1.2): the access point or switch it's really on. */
+  unifi?: { device_id: number | null; device_name: string | null; role: 'gateway' | 'switch' | 'ap' | 'other' | null; wired: boolean; ip: string | null } | null;
   device_name?: string;
   mac_address: string;
   custom_name?: string;
@@ -326,7 +356,7 @@ export interface Client {
 }
 
 export interface ClientVpnInfo {
-  service: 'l2tp' | 'sstp' | 'ovpn' | 'pptp' | 'wireguard' | 'ipsec';
+  service: 'l2tp' | 'sstp' | 'ovpn' | 'pptp' | 'pppoe' | 'wireguard' | 'ipsec';
   user: string;
   /** Where the user connected from. */
   remote: string | null;
@@ -349,6 +379,10 @@ export interface Backup {
   created_at: string;
   /** Holds passwords and keys; encrypted on disk, admin-only to view (#172). */
   contains_secrets?: boolean;
+  /** 'binary' for a RouterOS .backup file (#641): download only. */
+  format?: 'rsc' | 'binary';
+  /** A binary backup saved with the binary backup password. */
+  password_protected?: boolean;
   /** The device's type and tags, for the table (#219). */
   device_type?: string;
   device_tags?: { id: number; name: string; color: string }[];
@@ -379,6 +413,8 @@ export interface TopologyLink {
   neighbor_platform?: string;
   neighbor_mac?: string;
   stp_role?: string;
+  /** With stp_role root on a cable both ends reported: which end's root port it is. */
+  root_end?: 'from' | 'to' | 'both';
   stp_state?: string;
   bridge_name?: string;
   neighbor_caps?: string;
@@ -456,6 +492,45 @@ export interface ExternalTopologyNode {
   description?: string;
   /** Sent no name and no capabilities: a computer that speaks LLDP (#367). */
   host?: boolean;
+}
+
+/** A gateway's WAN: the interface it reports a public address on. */
+export interface GatewayWan {
+  iface: string | null;
+  /** Empty for a topology viewer. */
+  address: string;
+  up: boolean | null;
+  speedMbps: number | null;
+  /** The ISP: who owns the address, from the IP-to-ASN database. A topology viewer gets the name only. */
+  isp?: { asn: number | null; org: string | null; country: string | null } | null;
+}
+
+/** The internet above a site's SNMP gateway, where discovery put the gateway on the map. */
+export interface TopologyInternet {
+  /** The neighbour node that is the gateway. */
+  extId: string;
+  /** One of its sources: opens its device page (#607). */
+  sourceId?: number;
+  /** A UniFi gateway (1.2): opens its page. */
+  unifiId?: number;
+  gateway: string;
+  /** Its last SNMP read worked. */
+  ok: boolean;
+  wan: GatewayWan[];
+}
+
+/** A neighbour node that is an SNMP device (#607): its name, role and device page. */
+export interface TopologySnmpDevice {
+  extId: string;
+  /** One of its sources: opens its device page. */
+  sourceId?: number;
+  /** The UniFi device it is (1.2): opens that page when there's no SNMP one. */
+  unifiId?: number;
+  /** A UniFi device offline since it was added: no alerts, shown grey. */
+  quiet?: boolean;
+  name: string;
+  role: 'gateway' | 'switch' | 'ap' | 'other';
+  ok: boolean;
 }
 
 export interface MetricsSummary {

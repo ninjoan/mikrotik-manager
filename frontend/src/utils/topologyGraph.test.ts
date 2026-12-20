@@ -12,6 +12,14 @@ const base = (over: Partial<GraphInput> = {}): GraphInput => ({
 });
 
 describe('mergeCables', () => {
+  it('does not rejoin opposite LLDP and CDP reports with a missing port', () => {
+    const a = link(1, 1, 2, 'ether1', '');
+    const b = { ...link(2, 2, 1, 'ether7', 'ether1'), link_type: 'cdp' };
+    const far = new Map([[1, '2'], [2, '1']]);
+    expect(mergeCables([a, b], far)).toHaveLength(2);
+    expect(mergeCables([b, a], far)).toHaveLength(2);
+  });
+
   it('draws one edge for a cable both ends report', () => {
     const links = [link(1, 1, 2, 'ether1', 'sfp1', 'designated'), link(2, 2, 1, 'sfp1', 'ether1', 'root')];
     const far = new Map([[1, '2'], [2, '1']]);
@@ -28,6 +36,26 @@ describe('mergeCables', () => {
     const far = new Map([[1, '2'], [2, '1'], [3, '2'], [4, '1']]);
     const c = mergeCables(links, far);
     expect(c.map((x) => x.role)).toEqual(['root', 'blocked']);
+  });
+
+  it('marks the end whose root port the cable is, whichever end reported first', () => {
+    // 2 goes up to 1 through sfp1: the flow runs from 2 to 1 either way round.
+    const upFirst = mergeCables([link(1, 1, 2, 'ether1', 'sfp1', 'designated'), link(2, 2, 1, 'sfp1', 'ether1', 'root')], new Map([[1, '2'], [2, '1']]));
+    expect(upFirst[0]).toMatchObject({ source: '1', target: '2', rootPortAt: 'target' });
+    const downFirst = mergeCables([link(2, 2, 1, 'sfp1', 'ether1', 'root'), link(1, 1, 2, 'ether1', 'sfp1', 'designated')], new Map([[1, '2'], [2, '1']]));
+    expect(downFirst[0]).toMatchObject({ source: '2', target: '1', rootPortAt: 'source' });
+  });
+
+  it('follows the server when it merged both ends into one row', () => {
+    // The server keeps the lower id as from: 1's row, root because of 2's port.
+    const row = { ...link(1, 1, 2, 'ether1', 'sfp1', 'root'), root_end: 'to' as const };
+    expect(mergeCables([row], new Map([[1, '2']]))[0]).toMatchObject({ source: '1', target: '2', rootPortAt: 'target' });
+  });
+
+  it('gives no direction when both ends call the cable their root port', () => {
+    const c = mergeCables([link(1, 1, 2, 'ether1', 'sfp1', 'root'), link(2, 2, 1, 'sfp1', 'ether1', 'root')], new Map([[1, '2'], [2, '1']]));
+    expect(c[0].role).toBe('root');
+    expect(c[0].rootPortAt).toBeUndefined();
   });
 });
 
@@ -62,6 +90,65 @@ describe('buildTopologyGraph', () => {
     expect(chip.data.expanded).toBe(true);
     for (const c of open.nodes.filter((n) => n.kind === 'client')) expect(c.y).toBeGreaterThan(chip.y);
     expect(open.edges.filter((e) => e.kind === 'client' && e.source === chip.id)).toHaveLength(2);
+  });
+
+  describe('client places (#644)', () => {
+    const withClients = (over: Partial<GraphInput> = {}) => base({
+      devices: [dev(1), dev(2)],
+      links: [link(1, 1, 2, 'ether1', 'sfp1')],
+      clients: [
+        { mac: 'A', name: 'laptop', ip: null, deviceId: 2, interface: 'ether5', wireless: false, portKnown: true, vlan: 'VLAN 10' },
+        { mac: 'B', name: 'phone', ip: null, deviceId: 2, interface: 'wifi1', wireless: true, portKnown: true, vlan: 'VLAN 20' },
+      ],
+      expandedClients: new Set(['2']),
+      ...over,
+    });
+    const at = (g: ReturnType<typeof buildTopologyGraph>, id: string) => g.nodes.find((n) => n.id === id)!;
+
+    it('keeps a client card at its offset from its chip, wherever the device went', () => {
+      const saved = { '1': { x: 0, y: 0 }, '2': { x: 3000, y: 900 }, 'clients-2': { x: 3000, y: 1050 }, 'crel-client-A': { x: -200, y: 120 } };
+      const g = buildTopologyGraph(withClients({ saved }));
+      expect(at(g, 'client-A')).toMatchObject({ x: 2800, y: 1170 });
+      expect(at(g, 'client-A').pinned).toBeFalsy();
+      expect(at(g, 'client-A').parent).toBe('clients-2');
+    });
+
+    it('turns a place saved on the map into an offset from where its chip was saved', () => {
+      const saved = { '1': { x: 0, y: 0 }, '2': { x: 400, y: 300 }, 'clients-2': { x: 400, y: 450 }, 'client-A': { x: 300, y: 560 } };
+      const g = buildTopologyGraph(withClients({ saved }));
+      expect(at(g, 'client-A')).toMatchObject({ x: 300, y: 560 });
+      expect(at(g, 'client-A').pinned).toBeFalsy();
+    });
+
+    it('lays out afresh a client saved far from its chip', () => {
+      const saved = { '1': { x: 0, y: 0 }, '2': { x: 400, y: 300 }, 'clients-2': { x: 400, y: 450 }, 'client-A': { x: 9000, y: 7000 } };
+      const g = buildTopologyGraph(withClients({ saved }));
+      const a = at(g, 'client-A');
+      expect(Math.abs(a.x - 400)).toBeLessThan(1500);
+      expect(Math.abs(a.y - 450)).toBeLessThan(1500);
+    });
+
+    it('places unsaved cards below what is on the map, not below closed clients', () => {
+      const saved = { '1': { x: 0, y: 0 }, '2': { x: 0, y: 150 }, 'client-A': { x: 0, y: 50000 }, '77': { x: 0, y: 90000 } };
+      const g = buildTopologyGraph(withClients({ devices: [dev(1), dev(2), dev(3)], expandedClients: new Set(), saved }));
+      expect(at(g, '3').y).toBeLessThan(2000);
+    });
+
+    it('keeps the chip by its device too, and lays out afresh one left far behind', () => {
+      const moved = buildTopologyGraph(withClients({ saved: { '1': { x: 0, y: 0 }, '2': { x: 5000, y: 6000 }, 'crel-clients-2': { x: 40, y: 160 } } }));
+      expect(at(moved, 'clients-2')).toMatchObject({ x: 5040, y: 6160 });
+      const left = buildTopologyGraph(withClients({ saved: { '1': { x: 0, y: 0 }, '2': { x: 235, y: 6048 }, 'clients-2': { x: 420, y: 1595 } } }));
+      const chip = at(left, 'clients-2');
+      expect(Math.abs(chip.y - 6048)).toBeLessThan(1000);
+    });
+
+    it('lists every client chip for opening them all', () => {
+      expect(buildTopologyGraph(withClients({ expandedClients: new Set() }))).toMatchObject({ clientChips: ['2'], clientCount: 2 });
+      const byVlan = buildTopologyGraph(withClients({ expandedClients: new Set(), groupClientsByVlan: true }));
+      expect(byVlan.clientChips).toEqual(['2', 'clients-2:vlan:VLAN 10', 'clients-2:vlan:VLAN 20']);
+      const all = buildTopologyGraph(withClients({ expandedClients: new Set(byVlan.clientChips), groupClientsByVlan: true }));
+      expect(all.nodes.filter((n) => n.kind === 'client')).toHaveLength(2);
+    });
   });
 
   it('hangs clients learned on a port facing an unmanaged switch under that switch', () => {
@@ -153,6 +240,22 @@ describe('positions arranged by hand', () => {
   it('puts an unsaved, unconnected device below the arranged part', () => {
     const g = buildTopologyGraph({ ...base({ devices: [dev(1), dev(2), dev(9)], links: [link(1, 1, 2, 'e1', 'e2')] }), saved: { '1': { x: 0, y: 0 }, '2': { x: 0, y: 400 } } });
     expect(g.nodes.find((n) => n.id === '9')!.y).toBeGreaterThan(400);
+  });
+
+  it('moves a new card along its row rather than onto one arranged by hand', () => {
+    // 2 was arranged by hand where the layout now wants 3, as when hiding
+    // neighbours shrinks the row: 3 must not cover it.
+    const tree = () => base({ devices: [dev(1), dev(2), dev(3)], links: [link(1, 1, 2, 'e1', 'e2'), link(2, 1, 3, 'e3', 'e4')] });
+    const plain = buildTopologyGraph(tree());
+    const at = (g: typeof plain, id: string) => g.nodes.find((n) => n.id === id)!;
+    const want = { x: at(plain, '3').x - at(plain, '1').x, y: at(plain, '3').y - at(plain, '1').y };
+    for (const direction of ['down', 'right'] as const) {
+      const g = buildTopologyGraph({ ...tree(), direction, saved: { '1': { x: 0, y: 0 }, '2': want } });
+      expect(at(g, '2')).toMatchObject({ ...want, pinned: true });
+      const three = at(g, '3');
+      const apart = Math.abs(three.x - want.x) >= 200 || Math.abs(three.y - want.y) >= 110;
+      expect(apart).toBe(true);
+    }
   });
 
   it('gives a cable an id that survives discovery rewriting its rows', () => {
@@ -421,5 +524,82 @@ describe('OSPF links (#373)', () => {
     const edge = g.edges.find((e) => e.kind === 'discovered')!;
     expect([edge.source, edge.target].sort()).toEqual(['1', 'ext-ospf10999'].sort());
     expect(edge).toMatchObject({ ospf: 'OSPF', down: true });
+  });
+});
+
+describe('the internet above an SNMP gateway', () => {
+  const efg = { id: 'ext-efg', name: 'gw-efg', address: '192.168.0.1', platform: '', mac: 'B4' };
+  const toEfg: TopologyLink = { id: 9, from_device_id: 1, from_interface: 'sfp28-1', to_interface: 'eth4',
+    neighbor_address: '192.168.0.1', link_type: 'lldp', discovered_at: '2026-12-13T00:00:00Z' };
+  const internet = [{ extId: 'ext-efg', gateway: 'UniFi EFG', ok: true, wan: [{ iface: 'eth2', address: '203.0.113.7', up: true, speedMbps: 10000 }] }];
+  const input = (over: Partial<GraphInput> = {}) => base({
+    devices: [dev(1, 'core'), dev(2, 'access')], externalNodes: [efg], internet,
+    links: [toEfg, link(1, 2, 1, 'ether1', 'ether2', 'root')], ...over,
+  });
+  const at = (g: ReturnType<typeof buildTopologyGraph>, id: string) => g.nodes.find((n) => n.id === id)!;
+
+  it('tops the map, over the gateway, joined by its WAN', () => {
+    const g = buildTopologyGraph(input());
+    const top = at(g, 'internet-ext-efg');
+    expect(top).toMatchObject({ kind: 'internet', data: { gateway: 'UniFi EFG' } });
+    expect(top.y).toBeLessThan(at(g, 'ext-efg').y);
+    expect(at(g, 'ext-efg').y).toBeLessThan(at(g, '1').y);
+    expect(g.edges.find((e) => e.kind === 'internet')).toMatchObject({ id: 'inetedge-ext-efg', source: 'internet-ext-efg', target: 'ext-efg', label: 'eth2' });
+  });
+
+  it('goes above the gateway where the map was arranged by hand', () => {
+    const g = buildTopologyGraph(input({ saved: { 'ext-efg': { x: 900, y: 40 }, 1: { x: 900, y: 200 }, 2: { x: 900, y: 360 } } }));
+    expect(at(g, 'internet-ext-efg')).toMatchObject({ x: 900 });
+    expect(at(g, 'internet-ext-efg').y).toBeLessThan(40);
+  });
+
+  it('is drawn down when every WAN is down', () => {
+    const down = [{ ...internet[0], wan: [{ ...internet[0].wan[0], up: false }] }];
+    expect(buildTopologyGraph(input({ internet: down })).edges.find((e) => e.kind === 'internet')).toMatchObject({ down: true });
+  });
+
+  it('is left off when the gateway is not on the map', () => {
+    const g = buildTopologyGraph(input({ externalNodes: [], links: [link(1, 2, 1, 'ether1', 'ether2', 'root')] }));
+    expect(g.nodes.some((n) => n.kind === 'internet')).toBe(false);
+    expect(g.edges.some((e) => e.kind === 'internet')).toBe(false);
+  });
+});
+
+describe('mergeCables: tunnels from their settings (#627)', () => {
+  const tunnel = (id: number, from: number, to: number, fromIf: string, toIf: string | null, platform: string, state: 'up' | 'down'): TopologyLink =>
+    ({ ...link(id, from, to, fromIf, toIf ?? ''), to_interface: toIf ?? undefined, link_type: 'tunnel', neighbor_platform: platform, from_interface_type: platform === 'IPsec' ? 'ipsec' : 'eoip', link_state: state });
+
+  it('draws a tunnel dotted, named by its kind, and down when it is', () => {
+    const c = mergeCables([tunnel(1, 1, 2, 'hq', null, 'IPsec', 'down')], new Map([[1, '2']]));
+    expect(c).toEqual([expect.objectContaining({ source: '1', target: '2', label: 'hq', logical: 'tunnel', ospf: 'IPsec', down: true })]);
+  });
+
+  it('never folds a tunnel into the cable between the same two routers', () => {
+    // The cable's far port isn't known, which would let any report from 1 match it.
+    const cable = { ...link(1, 2, 1, 'ether1', ''), to_interface: undefined };
+    const c = mergeCables([cable, tunnel(2, 1, 2, 'hq', null, 'IPsec', 'down')], new Map([[1, '1'], [2, '2']]));
+    expect(c).toHaveLength(2);
+    expect(c[0]).not.toHaveProperty('down');
+  });
+
+  it('is the same line as discovery heard on the tunnel interface', () => {
+    const heard = { ...link(1, 1, 2, 'eoip-r2', 'eoip-r1'), link_type: 'mndp', from_interface_type: 'eoip' };
+    const c = mergeCables([heard, tunnel(2, 1, 2, 'eoip-r2', 'eoip-r1', 'EoIP', 'up')], new Map([[1, '2'], [2, '2']]));
+    expect(c).toEqual([expect.objectContaining({ label: 'eoip-r2 ↔ eoip-r1', logical: 'tunnel', ospf: 'EoIP' })]);
+  });
+});
+
+describe('SNMP devices discovery did not place (#607)', () => {
+  const ext = { id: 'ext-snmp6', name: 'JMS-FAB-SW01', address: '172.31.254.254', platform: '', mac: '', caps: '', description: '', host: false };
+  const snmp = [{ extId: 'ext-snmp6', sourceId: 6, name: 'JMS-FAB-SW01', role: 'switch' as const, ok: true }];
+
+  it('stays on the map on its own, with its role, when some link is hidden', () => {
+    const g = buildTopologyGraph(base({
+      devices: [dev(1), dev(2)], links: [link(1, 1, 2, 'ether1', 'ether1')],
+      externalNodes: [ext], snmp, hidden: new Set(['1--2']),
+    }));
+    const node = g.nodes.find((n) => n.id === 'ext-snmp6');
+    expect(node).toBeDefined();
+    expect(node!.data).toMatchObject({ snmp: { sourceId: 6, role: 'switch' } });
   });
 });

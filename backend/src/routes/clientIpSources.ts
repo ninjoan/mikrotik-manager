@@ -1,6 +1,7 @@
 /**
- * Client IP sources: per site, gateways whose ARP table (over SNMP) fills in
- * client IP addresses no MikroTik reports (services/clientIpSources).
+ * SNMP devices (#607), stored as client IP sources: per site, devices read
+ * over SNMP. A gateway's or switch's ARP table fills in client IP addresses
+ * no MikroTik reports (services/clientIpSources); every role is monitored.
  *
  * A site's admin (or a fleet admin) adds and changes them; secrets go in and
  * never come back out.
@@ -10,9 +11,12 @@ import { query, queryOne } from '../config/database';
 import { requireAuth } from '../middleware/auth';
 import { activeSite } from '../middleware/site';
 import {
-  viewOf, configOf, secretColumns, readArp, wouldFill, runSource, suggestedAddresses, missingIpCounts,
-  type SourceRow, type SourceConfig, type AuthProtocol, type PrivProtocol,
+  viewOf, configOf, secretColumns, readArp, readIdentity, wouldFill, runSource, suggestedAddresses, missingIpCounts,
+  readsArp, SNMP_ROLES, apiConfigOf, runFirewallApi, type SourceRow, type SourceConfig, type AuthProtocol, type PrivProtocol, type SnmpRole,
 } from '../services/clientIpSources';
+import { readFirewall, type FirewallApiConfig } from '../services/firewallApi';
+import { FIREWALL_KINDS, FIREWALL_PRODUCT, mergeHosts, type FirewallKind } from '../utils/firewallApi';
+import { encrypt } from '../utils/crypto';
 
 const router = Router();
 router.use(requireAuth);
@@ -36,7 +40,7 @@ function visibleSites(req: Request): number[] | null {
   return typeof site === 'number' ? [site] : Array.isArray(site) ? site : null;
 }
 
-type Parsed = { site_id: number; name: string | null; enabled: boolean; config: SourceConfig };
+type Parsed = { site_id: number; name: string | null; role: SnmpRole; enabled: boolean; config: SourceConfig };
 
 /**
  * The form, checked. A secret left out keeps the stored one (`stored`);
@@ -53,6 +57,8 @@ function parse(body: Record<string, unknown>, stored?: SourceRow): Parsed | { er
   if (version !== 'v2c' && version !== 'v3') return { error: 'Version must be v2c or v3.' };
   const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) || null : (stored?.name ?? null);
   const enabled = typeof body.enabled === 'boolean' ? body.enabled : (stored?.enabled ?? true);
+  const role = (body.role ?? stored?.role ?? 'gateway') as SnmpRole;
+  if (!SNMP_ROLES.includes(role)) return { error: 'Role must be gateway, switch, ap or other.' };
   const keep = stored ? configOf(stored) : null;
   const secret = (key: 'community' | 'v3_auth_key' | 'v3_priv_key'): string | null => {
     const v = body[key];
@@ -78,7 +84,15 @@ function parse(body: Record<string, unknown>, stored?: SourceRow): Parsed | { er
       if (k && (k.length < 8 || k.length > 128)) return { error: 'SNMPv3 keys are 8 to 128 characters.' };
     }
   }
-  return { site_id, name, enabled, config };
+  return { site_id, name, role, enabled, config };
+}
+
+/**
+ * One device is one thing in every site it's a source in: a role set on one
+ * of its sources is its role in all of them.
+ */
+async function sameRole(r: SourceRow): Promise<void> {
+  await query(`UPDATE client_ip_sources SET role = $2 WHERE lower(address) = lower($1) AND id <> $3 AND role <> $2`, [r.address, r.role, r.id]);
 }
 
 // GET /api/client-ip-sources — the sources in the sites the account sees.
@@ -112,6 +126,15 @@ router.post('/test', async (req, res) => {
   if (!isAdminOf(req, p.site_id) || (stored && !isAdminOf(req, stored.site_id))) {
     return res.status(403).json({ error: 'Client IP sources need the admin role on the site.' });
   }
+  if (!readsArp(p.role)) {
+    // Nothing of its ARP table is used: say what answered.
+    try {
+      res.json({ identity: await readIdentity(p.config) });
+    } catch (err) {
+      res.status(502).json({ error: `It didn't answer over SNMP: ${(err as Error).message}` });
+    }
+    return;
+  }
   try {
     const map = await readArp(p.config);
     res.json({ found: map.size, would_fill: await wouldFill(p.site_id, map) });
@@ -129,11 +152,12 @@ router.post('/', async (req, res) => {
   const s = secretColumns(p.config);
   const row = await queryOne<SourceRow>(
     `INSERT INTO client_ip_sources (site_id, name, address, port, version, community_encrypted, v3_user, v3_auth_protocol,
-                                    v3_auth_key_encrypted, v3_priv_protocol, v3_priv_key_encrypted, enabled)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+                                    v3_auth_key_encrypted, v3_priv_protocol, v3_priv_key_encrypted, enabled, role)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
     [p.site_id, p.name, p.config.address, p.config.port, p.config.version, s.community_encrypted,
       p.config.version === 'v3' ? p.config.v3_user : null, p.config.version === 'v3' ? p.config.v3_auth_protocol : null,
-      s.v3_auth_key_encrypted, p.config.version === 'v3' ? p.config.v3_priv_protocol : null, s.v3_priv_key_encrypted, p.enabled]);
+      s.v3_auth_key_encrypted, p.config.version === 'v3' ? p.config.v3_priv_protocol : null, s.v3_priv_key_encrypted, p.enabled, p.role]);
+  await sameRole(row!);
   // A first read straight away, so the card shows what it found.
   if (row && row.enabled) await runSource(row);
   const fresh = await queryOne<SourceRow>(`SELECT * FROM client_ip_sources WHERE id = $1`, [row!.id]);
@@ -149,12 +173,85 @@ router.put('/:id', async (req, res) => {
   const s = secretColumns(p.config);
   const row = await queryOne<SourceRow>(
     `UPDATE client_ip_sources SET name = $2, address = $3, port = $4, version = $5, community_encrypted = $6, v3_user = $7,
-            v3_auth_protocol = $8, v3_auth_key_encrypted = $9, v3_priv_protocol = $10, v3_priv_key_encrypted = $11, enabled = $12
+            v3_auth_protocol = $8, v3_auth_key_encrypted = $9, v3_priv_protocol = $10, v3_priv_key_encrypted = $11, enabled = $12,
+            role = $13
       WHERE id = $1 RETURNING *`,
     [stored.id, p.name, p.config.address, p.config.port, p.config.version, s.community_encrypted,
       p.config.version === 'v3' ? p.config.v3_user : null, p.config.version === 'v3' ? p.config.v3_auth_protocol : null,
-      s.v3_auth_key_encrypted, p.config.version === 'v3' ? p.config.v3_priv_protocol : null, s.v3_priv_key_encrypted, p.enabled]);
+      s.v3_auth_key_encrypted, p.config.version === 'v3' ? p.config.v3_priv_protocol : null, s.v3_priv_key_encrypted, p.enabled, p.role]);
+  await sameRole(row!);
+  if (stored.role !== p.role && !readsArp(p.role)) await query(`DELETE FROM gateway_networks WHERE source_id = $1`, [stored.id]);
   res.json(viewOf(row!));
+});
+
+/**
+ * The firewall API form (#595), checked against what's stored: a secret left
+ * out keeps the stored one, unless the address or the certificate check
+ * changed, so a saved key is never sent somewhere it wasn't saved for.
+ */
+function parseApi(body: Record<string, unknown>, stored: SourceRow | null): FirewallApiConfig | null | { error: string } {
+  const kind = body.kind;
+  if (kind === null || kind === '' || kind === undefined) return null;
+  if (!FIREWALL_KINDS.includes(kind as FirewallKind)) return { error: 'Choose OPNsense, pfSense or the pfSense REST API package.' };
+  let url: URL;
+  try { url = new URL(String(body.url ?? '').trim()); } catch { return { error: 'The address must be a web address, such as https://192.168.1.1.' }; }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return { error: 'The address must start with https:// or http://.' };
+  if (url.username || url.password || url.search || url.hash) return { error: 'Give the address alone: the login goes in its own fields.' };
+  const clean = url.toString().replace(/\/+$/, '');
+  const tlsVerify = body.tls_verify === undefined ? true : body.tls_verify === true;
+  const keep = stored ? apiConfigOf(stored) : null;
+  const moved = !keep || keep.kind !== kind || keep.url !== clean || (keep.tlsVerify && !tlsVerify);
+  const field = (k: 'key' | 'secret'): string | null | { error: string } => {
+    const v = body[k];
+    if (v === undefined || v === null || v === '') {
+      if (keep && !moved) return keep[k];
+      return null;
+    }
+    if (typeof v !== 'string' || v.length > 500 || [...v].some((ch) => ch.charCodeAt(0) < 32)) return { error: 'That key or password isn\'t valid.' };
+    return v;
+  };
+  const key = field('key'); const secret = field('secret');
+  if (key && typeof key === 'object') return key;
+  if (secret && typeof secret === 'object') return secret;
+  const username = String(body.username ?? '').trim().slice(0, 100) || null;
+  const need = (ok: boolean, what: string) => (ok ? null : { error: moved && keep ? `The address changed, so enter the ${what} again.` : `Enter the ${what}.` });
+  const missing = kind === 'opnsense' ? need(!!key && !!secret, 'API key and secret')
+    : kind === 'pfsense' ? need(!!username && !!secret, 'username and password') : need(!!key, 'API key');
+  if (missing) return missing;
+  return { kind: kind as FirewallKind, url: clean, username: kind === 'pfsense' ? username : null, key: key as string | null, secret: secret as string | null, tlsVerify };
+}
+
+// POST /api/client-ip-sources/:id/api/test — read the firewall's API once; changes nothing.
+router.post('/:id/api/test', async (req, res) => {
+  const stored = await queryOne<SourceRow>(`SELECT * FROM client_ip_sources WHERE id = $1`, [Number(req.params.id)]);
+  if (!stored || !isAdminOf(req, stored.site_id)) return res.status(404).json({ error: 'Source not found' });
+  const api = parseApi((req.body ?? {}) as Record<string, unknown>, stored);
+  if (!api) return res.status(400).json({ error: 'Choose the firewall\'s kind first.' });
+  if ('error' in api) return res.status(400).json({ error: api.error });
+  try {
+    const { arp, leases } = await readFirewall(api);
+    const { ips, names } = mergeHosts([...arp, ...leases]);
+    res.json({ arp: arp.length, leases: leases.length, clients: ips.size, names: names.size, would_fill: await wouldFill(stored.site_id, ips) });
+  } catch (err) {
+    res.status(502).json({ error: `Couldn't read ${FIREWALL_PRODUCT[api.kind]}: ${(err as Error).message}` });
+  }
+});
+
+// PUT /api/client-ip-sources/:id/api — set or remove the firewall's API; a set one is read straight away.
+router.put('/:id/api', async (req, res) => {
+  const stored = await queryOne<SourceRow>(`SELECT * FROM client_ip_sources WHERE id = $1`, [Number(req.params.id)]);
+  if (!stored || !isAdminOf(req, stored.site_id)) return res.status(404).json({ error: 'Source not found' });
+  const api = parseApi((req.body ?? {}) as Record<string, unknown>, stored);
+  if (api && 'error' in api) return res.status(400).json({ error: api.error });
+  const row = await queryOne<SourceRow>(
+    `UPDATE client_ip_sources SET api_kind = $2, api_url = $3, api_username = $4, api_key_encrypted = $5, api_secret_encrypted = $6,
+            api_tls_verify = $7, api_last_read_at = NULL, api_last_found = NULL, api_last_filled = NULL, api_last_error = NULL
+      WHERE id = $1 RETURNING *`,
+    [stored.id, api?.kind ?? null, api?.url ?? null, api?.username ?? null, api?.key ? encrypt(api.key) : null,
+      api?.secret ? encrypt(api.secret) : null, api?.tlsVerify ?? true]);
+  if (row && api && row.enabled) await runFirewallApi(row);
+  const fresh = await queryOne<SourceRow>(`SELECT * FROM client_ip_sources WHERE id = $1`, [stored.id]);
+  res.json(viewOf(fresh!));
 });
 
 // DELETE /api/client-ip-sources/:id — addresses already filled stay until a MikroTik reports others.

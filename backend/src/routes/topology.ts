@@ -3,13 +3,17 @@ import { topologyForViewer } from '../utils/topologyViewer';
 import { siblingLinkIds } from '../utils/topologySiblings';
 import { Router, Request, Response } from 'express';
 import { query, queryOne } from '../config/database';
-import { CLIENT_SIGHTINGS, INFRA_MAC } from '../utils/clientPorts';
+import { CLIENT_SIGHTINGS, CLIENT_SIGHTING_ORDER, INFRA_MAC, INFRA_PORTS_CTE } from '../utils/clientPorts';
 import { requireAuth, requireWrite, isSiteScoped } from '../middleware/auth';
-import { siteScopeDevices, siteScopeByDevice, type SiteScope } from '../utils/siteScope';
+import { siteScopeDevices, siteScopeByDevice, siteList, type SiteScope } from '../utils/siteScope';
+import { siteSnmpDevices, isGatewayNeighbour, onePerDevice } from '../services/topology/siteGateway';
+import { siteUnifiDevices } from '../services/unifi';
+import { placeUnifi, unifiNodeId } from '../utils/unifiTopology';
 import { keyInReach, topologyKeyEnds, type MapReach } from '../utils/topologyKeys';
 import { stpDomains, resolveStpUpstreams } from '../utils/stpUpstream';
 import { deviceWaysUp } from '../services/topology/wayUp';
 import { ospfTopologyLinks, type OspfPeerRow } from '../services/topology/ospfLinks';
+import { tunnelTopologyLinks, type TunnelEndRow, type MtmTunnelRow } from '../services/topology/tunnelLinks';
 import { activeSite, writableScope, targetSite } from '../middleware/site';
 import { roleInSite, roleAtLeast, roleOnDevice } from '../utils/siteAccess';
 import { clientAttachments, vlanLabel, type ClientSighting } from '../utils/topologyClients';
@@ -27,7 +31,7 @@ router.use(requireAuth);
 /**
  * The devices, nodes, hand-drawn links and clients a site-scoped account's map
  * holds in these sites (P1-7): what it may see of the saved arrangement, hidden
- * links and colours, and change. Clients are read only when a key names one.
+ * links and colors, and change. Clients are read only when a key names one.
  */
 async function mapReach(scope: SiteScope, ext: Set<string> | null, keys: string[]): Promise<MapReach> {
   const inSite = siteScopeDevices(scope);
@@ -190,6 +194,33 @@ async function ospfPeersIn(siteId: SiteScope): Promise<OspfPeerRow[]> {
   ).catch(() => [] as OspfPeerRow[]);
 }
 
+/**
+ * Tunnels in scope, for links from their settings (#627): IPsec peers and
+ * EoIP/GRE/IPIP tunnels as the slow poll found them, WireGuard peers (up when
+ * the last handshake is under 15 minutes old), and the manager's own IPsec
+ * tunnels. Disabled ones are left out.
+ */
+async function tunnelsIn(siteId: SiteScope): Promise<{ rows: TunnelEndRow[]; mtm: MtmTunnelRow[] }> {
+  const t = siteScopeByDevice(siteId, 't.device_id');
+  const w = siteScopeByDevice(siteId, 'w.device_id');
+  const [tunnels, wg, mtm] = await Promise.all([
+    query<TunnelEndRow>(
+      `SELECT t.device_id, t.kind, t.name, t.remote_address AS remote, NULL AS allowed, (t.status = 'up') AS up
+         FROM device_tunnels t
+        WHERE t.kind IN ('ipsec', 'eoip', 'gre', 'ipip') AND t.status <> 'disabled' ${t ? `AND ${t}` : ''}`
+    ).catch(() => [] as TunnelEndRow[]),
+    query<TunnelEndRow>(
+      `SELECT w.device_id, 'wireguard' AS kind, COALESCE(w.interface, w.name, '') AS name, w.endpoint AS remote,
+              w.allowed_address AS allowed,
+              (w.last_handshake_sec IS NOT NULL AND w.last_handshake_sec + EXTRACT(EPOCH FROM NOW() - w.updated_at) < 900) AS up
+         FROM wireguard_peers w
+        WHERE NOT w.disabled AND NOT w.interface_disabled ${w ? `AND ${w}` : ''}`
+    ).catch(() => [] as TunnelEndRow[]),
+    query<MtmTunnelRow>(`SELECT name, a_device_id, b_device_id FROM ipsec_tunnels`).catch(() => [] as MtmTunnelRow[]),
+  ]);
+  return { rows: [...tunnels, ...wg], mtm };
+}
+
 /** Interface MAC → device, for IS-IS neighbours, which are named by MAC (#564). A MAC two devices share names neither. */
 async function macIndex(peers: OspfPeerRow[]): Promise<Map<string, number>> {
   const macs = [...new Set(peers.map((p) => p.remote_mac?.toUpperCase()).filter((m): m is string => !!m))];
@@ -205,7 +236,11 @@ async function neighboursIn(siteId: SiteScope): Promise<Set<string>> {
   const { devices, graph } = await mapGraph(siteId);
   const peers = await ospfPeersIn(siteId);
   const ospf = ospfTopologyLinks(peers, devices, graph.links, graph.externalNodes, await macIndex(peers));
-  return new Set([...graph.externalNodes, ...ospf.externalNodes].map((n) => n.id));
+  // SNMP devices discovery didn't place are on the map by their own id (#607).
+  const snmp = (await siteSnmpDevices(siteList(siteId)).catch(() => [])).map((g) => `ext-snmp${g.sourceId}`);
+  // So are UniFi devices (1.2); a few of these ids are neighbours' already.
+  const unifi = (await siteUnifiDevices(siteList(siteId)).catch(() => [])).map((d) => unifiNodeId(d.id));
+  return new Set([...graph.externalNodes, ...ospf.externalNodes].map((n) => n.id).concat(snmp, unifi));
 }
 
 // GET /api/topology
@@ -237,7 +272,7 @@ router.get('/', async (req, res) => {
     positions: Object.fromEntries(posRows.map((r) => [r.node_key, { x: Number(r.x), y: Number(r.y) }])),
     anchors: Object.fromEntries(anchorRows.filter((r) => r.source_handle || r.target_handle)
       .map((r) => [r.edge_key, { sourceHandle: r.source_handle, targetHandle: r.target_handle }])),
-    // A colour per link (#260).
+    // A color per link (#260).
     colors: Object.fromEntries(anchorRows.filter((r) => r.color).map((r) => [r.edge_key, r.color])),
   };
   // A name and type for neighbours discovery found (#260).
@@ -279,6 +314,10 @@ router.get('/', async (req, res) => {
   const ospfPeers = await ospfPeersIn(siteId);
   const ospf = ospfTopologyLinks(ospfPeers, devices, [...graph.links, ...stpLinks], graph.externalNodes, await macIndex(ospfPeers));
 
+  // Links from tunnels' settings (#627), between managed devices on the map.
+  const tunnels = await tunnelsIn(siteId);
+  const tunnelLinks = tunnelTopologyLinks(tunnels.rows, tunnels.mtm, devices);
+
   // Each device's way up, for the tiered layout (#367): the gateway on top.
   // Best-effort; without it the map falls back to the spanning-tree tree.
   const waysUp = await deviceWaysUp(siteScopeDevices(siteId, 'd')).catch((e) => {
@@ -286,13 +325,73 @@ router.get('/', async (req, res) => {
     return [];
   });
 
+  // The internet above each site's SNMP gateway, where discovery put the
+  // gateway on the map: its WAN interfaces and public addresses.
+  const externalNodes = [...graph.externalNodes, ...ospf.externalNodes];
+  // Every SNMP device discovery put there keeps its name and gets its role's
+  // icon (#607); only a gateway has the internet above it.
+  type SnmpDevice = Awaited<ReturnType<typeof siteSnmpDevices>>[number];
+  // An entry has a sourceId (SNMP), a unifiId (UniFi), or both: the device page each opens.
+  const internet: { extId: string; sourceId?: number; unifiId?: number; gateway: string; ok: boolean; wan: SnmpDevice['wan'] }[] = [];
+  const snmp: { extId: string; sourceId?: number; unifiId?: number; name: string; role: SnmpDevice['role']; ok: boolean; quiet?: boolean }[] = [];
+  const discoveredCount = externalNodes.length;
+  const managedAddresses = new Set(devices.map((d) => String(d.ip_address ?? '').trim().toLowerCase()).filter(Boolean));
+  // One node per device, though it may be an SNMP device in several sites.
+  const snmpDevices = onePerDevice(await siteSnmpDevices(siteList(siteId)).catch(() => []));
+  for (const g of snmpDevices) {
+    let placed = false;
+    for (const n of externalNodes.slice(0, discoveredCount)) {
+      if (snmp.some((i) => i.extId === n.id) || !isGatewayNeighbour(g, { address: n.address, name: n.name })) continue;
+      placed = true;
+      snmp.push({ extId: n.id, sourceId: g.sourceId, name: g.name, role: g.role, ok: g.ok });
+      if (g.role === 'gateway') internet.push({ extId: n.id, sourceId: g.sourceId, gateway: g.name, ok: g.ok, wan: g.wan });
+    }
+    // Discovery leaves off a device it can't place, one heard on a VLAN with a
+    // dozen others say (#607): an SNMP device is still on the map, on its own,
+    // to be dragged into place and linked by hand. One that is also managed as
+    // a MikroTik device is already there.
+    if (placed || managedAddresses.has(g.address.trim().toLowerCase())) continue;
+    const extId = `ext-snmp${g.sourceId}`;
+    externalNodes.push({ id: extId, name: g.name, address: g.address, platform: '', mac: '', caps: '', description: '', host: false });
+    snmp.push({ extId, sourceId: g.sourceId, name: g.name, role: g.role, ok: g.ok });
+    if (g.role === 'gateway') internet.push({ extId, sourceId: g.sourceId, gateway: g.name, ok: g.ok, wan: g.wan });
+  }
+
+  // UniFi devices (1.2): a neighbour discovery heard, an SNMP device's node,
+  // or a node of their own; each linked to the UniFi device it uplinks to.
+  const unifiDevices = await siteUnifiDevices(siteList(siteId)).catch(() => []);
+  // An SNMP device's node is known by every address SNMP reads off it too.
+  const snmpAddresses = new Map<string, string[]>();
+  for (const e of snmp) {
+    const g = snmpDevices.find((x) => x.sourceId === e.sourceId);
+    if (g) snmpAddresses.set(e.extId, [...g.ownAddresses]);
+  }
+  const placement = placeUnifi(unifiDevices,
+    externalNodes.map((n) => ({ id: n.id, address: n.address ?? '', mac: n.mac ?? '', addresses: snmpAddresses.get(n.id) })), managedAddresses);
+  const unifiInternet = (extId: string, d: (typeof unifiDevices)[number]) => {
+    if (d.role !== 'gateway' || internet.some((i) => i.extId === extId)) return;
+    internet.push({ extId, unifiId: d.id, gateway: d.name, ok: d.online, wan: d.wans.map((w) => ({ iface: w, address: '', up: null, speedMbps: null, isp: null })) });
+  };
+  for (const [extId, d] of placement.placed) {
+    const entry = snmp.find((x) => x.extId === extId);
+    if (entry) entry.unifiId = d.id;
+    else snmp.push({ extId, unifiId: d.id, name: d.name, role: d.role, ok: d.online, quiet: d.quiet });
+    unifiInternet(extId, d);
+  }
+  for (const d of placement.own) {
+    const extId = unifiNodeId(d.id);
+    externalNodes.push({ id: extId, name: d.name, address: d.ip ?? '', platform: d.model ?? 'UniFi', mac: d.mac ?? '', caps: '', description: '', host: false });
+    snmp.push({ extId, unifiId: d.id, name: d.name, role: d.role, ok: d.online, quiet: d.quiet });
+    unifiInternet(extId, d);
+  }
+
   // A site-scoped account sees only what's saved for its own part of the map:
-  // others' arrangement, colours, hidden links and neighbour names name their
+  // others' arrangement, colors, hidden links and neighbour names name their
   // devices and neighbours (P1-7).
   let hidden = hiddenRows;
   let overrides = neighbourOverrides;
   if (isSiteScoped(req.user)) {
-    const ext = new Set([...graph.externalNodes, ...ospf.externalNodes].map((n) => n.id));
+    const ext = new Set(externalNodes.map((n) => n.id));
     const keys = [...Object.keys(layout.positions), ...Object.keys(layout.anchors), ...Object.keys(layout.colors), ...hiddenRows.map((r) => r.edge_key)];
     const reach = await mapReach(siteId, ext, keys);
     const keep = <T>(o: Record<string, T>) => Object.fromEntries(Object.entries(o).filter(([k]) => keyInReach(k, reach)));
@@ -309,8 +408,11 @@ router.get('/', async (req, res) => {
     upstreams,
     waysUp,
     stpDomains: stpDomains(bridges, allLinks),
-    links: [...graph.links, ...stpLinks, ...ospf.links],
-    externalNodes: [...graph.externalNodes, ...ospf.externalNodes],
+    links: [...graph.links, ...stpLinks, ...ospf.links, ...tunnelLinks],
+    externalNodes,
+    internet,
+    snmp,
+    unifiLinks: placement.links,
     segConns: graph.segConns,
     ambiguous: graph.ambiguous,
     nodes,
@@ -330,21 +432,30 @@ const NODE_KINDS = ['modem', 'router', 'firewall', 'switch', 'ap', 'server', 'na
 
 async function topologyClients(siteId: ReturnType<typeof activeSite>) {
   const scope = siteScopeByDevice(siteId, 'c.device_id');
-  const [sightings, uplinkRows, ports] = await Promise.all([
+  const [sightings, uplinkRows, infraRows, ports] = await Promise.all([
     query<ClientSighting>(
       // Not a managed device's own port, which the AP it's cabled to learns
       // on its uplink, as the Clients page leaves them out too (#514).
-      `SELECT c.mac_address, c.device_id, c.interface_name, c.client_type, c.last_seen,
-              c.hostname, c.custom_name, c.ip_address, c.vendor, c.vlan_id, d.site_id
+      // `pick` is the Clients page's order of a MAC's sightings, so the map
+      // settles a tie the way that page does (#646).
+      `WITH ${INFRA_PORTS_CTE}
+       SELECT c.mac_address, c.device_id, c.interface_name, c.client_type, c.last_seen,
+              c.hostname, c.custom_name, c.ip_address, c.vendor, c.vlan_id, d.site_id,
+              ROW_NUMBER() OVER (PARTITION BY UPPER(c.mac_address) ORDER BY ${CLIENT_SIGHTING_ORDER}) AS pick
          FROM ${CLIENT_SIGHTINGS} c JOIN devices d ON d.id = c.device_id
         WHERE c.active AND c.client_type <> 'vpn' AND NOT ${INFRA_MAC} ${scope ? `AND ${scope}` : ''}`
     ),
-    // Ports with a neighbour: facing another managed device (the client is
-    // further along) or an unmanaged one (the client is behind it).
+    // Ports facing a neighbour the manager doesn't manage: the client is behind it.
     query<{ from_device_id: number; from_interface: string; managed: boolean }>(
       `SELECT from_device_id, from_interface, (to_device_id IS NOT NULL) AS managed FROM topology_links
         WHERE from_interface IS NOT NULL`
     ),
+    // Ports facing another managed device, as the Clients page counts them
+    // (#646): both ends of a link, the bond a member port is in, and a
+    // neighbour matched by address or name. Only the reporting end's own
+    // port counted before, so a bond or a link only the far end reported
+    // looked like an access port and won clients from the real one.
+    query<{ device_id: number; port: string }>(`WITH ${INFRA_PORTS_CTE} SELECT device_id, port FROM infra_ports`),
     query<{ device_id: number; name: string; type: string | null; vlan_id: string | null }>(
       `SELECT device_id, name, type, config_json->>'vlan-id' AS vlan_id FROM interfaces`),
   ]);
@@ -355,7 +466,10 @@ async function topologyClients(siteId: ReturnType<typeof activeSite>) {
   for (const v of bridgeVlanNames) if (v.name) vlanNames.set(`${v.device_id}:${v.vlan_id}`, v.name);
   for (const p of ports) if (p.type === 'vlan' && p.vlan_id) vlanNames.set(`${p.device_id}:${p.vlan_id}`, p.name);
   const portKey = (r: { from_device_id: number; from_interface: string }) => `${r.from_device_id}:${r.from_interface.toLowerCase()}`;
-  const uplinks = new Set(uplinkRows.filter((r) => r.managed).map(portKey));
+  const uplinks = new Set([
+    ...uplinkRows.filter((r) => r.managed).map(portKey),
+    ...infraRows.map((r) => `${r.device_id}:${r.port.toLowerCase()}`),
+  ]);
   const neighbourPorts = new Set(uplinkRows.filter((r) => !r.managed).map(portKey));
   const types = new Map(ports.filter((p) => p.type).map((p) => [`${p.device_id}:${p.name.toLowerCase()}`, p.type!]));
   const labelled = sightings.map((s) => ({ ...s, vlan: vlanLabel(s.device_id, s.interface_name, (s as { vlan_id?: number | null }).vlan_id ?? null, types, vlanNames) }));
@@ -559,7 +673,12 @@ router.post('/discover', requireWrite, async (req, res) => {
 
 // ─── The arrangement of the map (#147) ──────────────────────────────────────
 
-const LAYOUT_KEY = /^[A-Za-z0-9:_.|@-]{1,400}$/;
+/**
+ * A map key: up to 400 characters, none of them control characters. A VLAN
+ * chip's id carries the VLAN's name ("clients-8:vlan:VLAN 10 · guests"), and
+ * a narrower pattern refused every save made with one on screen (#644).
+ */
+const LAYOUT_KEY = { test: (k: string) => k.length >= 1 && k.length <= 400 && !/\p{Cc}/u.test(k) };
 const HANDLES = new Set(['t', 'b', 'l', 'r']);
 const MAX_LAYOUT_ENTRIES = 20_000;
 
@@ -576,7 +695,7 @@ router.put('/layout', requireWrite, async (req, res) => {
   if (await refuseKeysOutOfReach(req, res, [...pos, ...anc, ...col].map(([k]) => k))) return;
   for (const [k, v] of col) {
     if (!LAYOUT_KEY.test(k) || (v !== null && !/^#[0-9a-f]{6}$/i.test(String(v)))) {
-      return res.status(400).json({ error: 'A colour is #rrggbb, or null for the default' });
+      return res.status(400).json({ error: 'A color is #rrggbb, or null for the default' });
     }
   }
   const keys: string[] = []; const xs: number[] = []; const ys: number[] = [];
@@ -585,6 +704,9 @@ router.put('/layout', requireWrite, async (req, res) => {
     if (!LAYOUT_KEY.test(k) || !Number.isFinite(x) || !Number.isFinite(y) || Math.abs(x) > 1e7 || Math.abs(y) > 1e7) {
       return res.status(400).json({ error: `Bad position for ${k.slice(0, 60)}` });
     }
+    // The column holds 200: a longer key (a VLAN chip with a very long name)
+    // isn't kept, rather than the whole arrangement being refused.
+    if (k.length > 200) continue;
     keys.push(k); xs.push(x); ys.push(y);
   }
   const setKeys: string[] = []; const srcs: (string | null)[] = []; const tgts: (string | null)[] = []; const clear: string[] = [];
@@ -610,7 +732,7 @@ router.put('/layout', requireWrite, async (req, res) => {
        ON CONFLICT (edge_key) DO UPDATE SET source_handle = EXCLUDED.source_handle, target_handle = EXCLUDED.target_handle, updated_at = NOW()`,
       [setKeys, srcs, tgts]);
   }
-  // Clearing sides keeps a colour, and the other way round: one row holds both.
+  // Clearing sides keeps a color, and the other way round: one row holds both.
   if (clear.length) await query(`UPDATE topology_edge_anchors SET source_handle = NULL, target_handle = NULL, updated_at = NOW() WHERE edge_key = ANY($1::text[])`, [clear]);
   if (col.length) {
     await query(
@@ -630,7 +752,7 @@ router.post('/layout/reset', requireWrite, async (req, res) => {
   const edges = Array.isArray(req.body?.edges) ? (req.body.edges as unknown[]).map(String).filter((k) => LAYOUT_KEY.test(k)) : [];
   if (await refuseKeysOutOfReach(req, res, [...keys, ...edges].slice(0, MAX_LAYOUT_ENTRIES * 2))) return;
   if (keys.length) await query(`DELETE FROM topology_positions WHERE node_key = ANY($1::text[])`, [keys.slice(0, MAX_LAYOUT_ENTRIES)]);
-  // The sides links attach at; a colour someone chose is kept (#260).
+  // The sides links attach at; a color someone chose is kept (#260).
   if (edges.length) {
     await query(`UPDATE topology_edge_anchors SET source_handle = NULL, target_handle = NULL WHERE edge_key = ANY($1::text[])`, [edges.slice(0, MAX_LAYOUT_ENTRIES)]);
     await query(`DELETE FROM topology_edge_anchors WHERE source_handle IS NULL AND target_handle IS NULL AND color IS NULL`);

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowLeft, RefreshCw, Activity, Cpu, MemoryStick, Clock, ExternalLink, TerminalSquare, ShieldCheck, Copy, Check, GitBranch, KeySquare, LifeBuoy } from 'lucide-react';
+  ArrowLeft, RefreshCw, Layers, Clock, ExternalLink, TerminalSquare, ShieldCheck, Copy, Check, GitBranch, KeySquare, LifeBuoy } from 'lucide-react';
 import { hostPort, winboxAddress } from '../utils/deviceAddress';
 import { devicesApi, metricsApi } from '../services/api';
 import { useCanWrite, useIsAdminIn } from '../hooks/useCanWrite';
@@ -11,10 +11,12 @@ import DevicePasswordModal from '../components/devices/DevicePasswordModal';
 import { invalidateDevice } from '../utils/invalidateDevice';
 import { useSiteStore, scopeSwitch, SCOPE_SWITCH_WINDOW_MS } from '../store/siteStore';
 import { useSiteView } from '../hooks/useSiteView';
+import TimedChangesList from '../components/TimedChangesList';
 import SwitchPortDiagram from '../components/ports/SwitchPortDiagram';
 import DeviceTagPicker from '../components/devices/DeviceTagPicker';
 import TerminalModal from '../components/TerminalModal';
 import DeviceLocationSection from '../components/device-detail/DeviceLocationSection';
+import DeviceResourceCards from '../components/device-detail/DeviceResourceCards';
 import VlansTab from '../components/device-detail/VlansTab';
 import RoutingTab from '../components/device-detail/RoutingTab';
 import FirewallTab from '../components/device-detail/FirewallTab';
@@ -23,7 +25,7 @@ import SystemConfigTab from '../components/device-detail/SystemConfigTab';
 import ConfigHistoryTab from '../components/device-detail/ConfigHistoryTab';
 import ExportTab from '../components/device-detail/ExportTab';
 import HardwareTab from '../components/device-detail/HardwareTab';
-import GraphsTab, { graphFocus } from '../components/device-detail/GraphsTab';
+import GraphsTab, { graphFocus, graphTimestamp } from '../components/device-detail/GraphsTab';
 import ToolsTab from '../components/device-detail/ToolsTab';
 import RadiosTab from '../components/device-detail/RadiosTab';
 import AntennaAlignerTab from '../components/device-detail/AntennaAlignerTab';
@@ -45,24 +47,18 @@ import DeviceTopTraffic from '../components/device-detail/DeviceTopTraffic';
 
 type TabKey = 'overview' | 'ports' | 'bridges' | 'dot1x' | 'vlans' | 'routing' | 'firewall' | 'security' | 'queues' | 'connections' | 'config' | 'firmware' | 'config-history' | 'export' | 'hardware' | 'graphs' | 'tools' | 'radios' | 'alignment' | 'lte';
 
-function formatUptime(raw: string): string {
-  if (!raw) return '—';
-  const weeks   = parseInt(raw.match(/(\d+)w/)?.[1] ?? '0', 10);
-  const days    = parseInt(raw.match(/(\d+)d/)?.[1] ?? '0', 10);
-  const hours   = parseInt(raw.match(/(\d+)h/)?.[1] ?? '0', 10);
-  const minutes = parseInt(raw.match(/(\d+)m/)?.[1] ?? '0', 10);
-  const seconds = parseInt(raw.match(/(\d+)s/)?.[1] ?? '0', 10);
-
-  const parts: string[] = [];
-  if (weeks)   parts.push(`${weeks} ${weeks   === 1 ? 'Week'   : 'Weeks'}`);
-  if (days)    parts.push(`${days} ${days     === 1 ? 'Day'    : 'Days'}`);
-  if (hours)   parts.push(`${hours} ${hours   === 1 ? 'Hour'   : 'Hours'}`);
-  if (minutes) parts.push(`${minutes} ${minutes === 1 ? 'Minute' : 'Minutes'}`);
-
-  // Only show seconds when nothing larger is present (uptime < 1 minute)
-  if (parts.length === 0) parts.push(`${seconds} ${seconds === 1 ? 'Second' : 'Seconds'}`);
-
-  return parts.join(' ');
+function uptimeParts(raw = '') {
+  const parts = [
+    { unit: 'week', suffix: 'w', value: Number(raw.match(/(\d+)w/)?.[1]) },
+    { unit: 'day', suffix: 'd', value: Number(raw.match(/(\d+)d/)?.[1]) },
+    { unit: 'hour', suffix: 'h', value: Number(raw.match(/(\d+)h/)?.[1]) },
+    { unit: 'minute', suffix: 'm', value: Number(raw.match(/(\d+)m/)?.[1]) },
+  ].filter(({ value }) => value > 0);
+  // Show seconds only when the device has been up for less than a minute.
+  if (raw && parts.length === 0) {
+    parts.push({ unit: 'second', suffix: 's', value: Number(raw.match(/(\d+)s/)?.[1] ?? 0) });
+  }
+  return parts;
 }
 
 export default function DeviceDetailPage() {
@@ -74,7 +70,14 @@ export default function DeviceDetailPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const VALID_TABS: TabKey[] = ['overview', 'ports', 'bridges', 'dot1x', 'vlans', 'routing', 'firewall', 'security', 'queues', 'connections', 'config', 'firmware', 'config-history', 'export', 'hardware', 'graphs', 'tools', 'radios', 'alignment', 'lte'];
   const requestedTab = searchParams.get('tab') as TabKey | null;
-  const [activeTab, setActiveTab] = useState<TabKey>(requestedTab && VALID_TABS.includes(requestedTab) ? requestedTab : 'overview');
+  const activeTab = requestedTab && VALID_TABS.includes(requestedTab) ? requestedTab : 'overview';
+  const setActiveTab = (tab: TabKey) => {
+    const params = new URLSearchParams(searchParams);
+    if (tab === 'overview') params.delete('tab'); else params.set('tab', tab);
+    params.delete('graph');
+    params.delete('graphAt');
+    setSearchParams(params, { replace: true });
+  };
   const [autoOpenBridge, setAutoOpenBridge] = useState<string | null>(null);
   const [showTerminal, setShowTerminal] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -231,13 +234,7 @@ export default function DeviceDetailPage() {
   const tabs = allTabs.filter((t) => !device.ssh_only || t.key === 'overview' || t.key === 'config-history' || t.key === 'export');
   // A tab that isn't offered (an SSH-only device, or a link to one) shows the overview.
   const shownTab: TabKey = tabs.some((t) => t.key === activeTab) ? activeTab : 'overview';
-
-  const cpuLoad = parseInt(resources?.['cpu-load'] || '0', 10);
-  const memTotal = parseInt(resources?.['total-memory'] || '0', 10);
-  const memFree = parseInt(resources?.['free-memory'] || '0', 10);
-  const memUsed = memTotal - memFree;
-  const memPercent = memTotal > 0 ? Math.round((memUsed / memTotal) * 100) : 0;
-  const formatMB = (bytes: number) => `${Math.round(bytes / 1024 / 1024)} MB`;
+  const uptime = uptimeParts(resources?.uptime);
 
   return (
     <div className="space-y-4">
@@ -299,7 +296,7 @@ export default function DeviceDetailPage() {
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2 flex-wrap sm:ml-auto sm:flex-shrink-0">
+        <div className="flex items-center gap-2 flex-wrap sm:ml-auto sm:flex-shrink-0 print:hidden">
           <button
             onClick={() => void openWebAdmin()}
             className="btn-secondary flex items-center gap-2 text-sm"
@@ -380,7 +377,8 @@ export default function DeviceDetailPage() {
               'px-4 py-2.5 text-sm font-medium border-b-2 transition-colors -mb-px whitespace-nowrap',
               shownTab === tab.key
                 ? 'border-blue-600 text-blue-600 dark:text-blue-400'
-                : 'border-transparent text-gray-500 dark:text-slate-400 hover:text-gray-700 dark:hover:text-slate-300'
+                // Printed, only the tab shown is named (#630).
+                : 'border-transparent text-gray-500 dark:text-slate-400 hover:text-gray-700 dark:hover:text-slate-300 print:hidden'
             )}
           >
             {tab.label}
@@ -394,69 +392,53 @@ export default function DeviceDetailPage() {
           {/* Resource stats (read over the API; none for an SSH-only device, #174) */}
           {!device.ssh_only && (
           <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="card p-4">
-              <div className="flex items-center gap-2 mb-2">
-                <Cpu className="w-4 h-4 text-blue-500" />
-                <span className="text-xs font-medium text-gray-500 dark:text-slate-400">CPU Load</span>
-              </div>
-              <div className="text-2xl font-bold text-gray-900 dark:text-white">
-                {resources ? `${cpuLoad}%` : '—'}
-              </div>
-              {resources && (
-                <div className="mt-2 h-1.5 bg-gray-200 dark:bg-slate-600 rounded-full">
-                  <div
-                    className={clsx(
-                      'h-full rounded-full transition-all',
-                      cpuLoad > 80 ? 'bg-red-500' : cpuLoad > 50 ? 'bg-yellow-500' : 'bg-green-500'
-                    )}
-                    style={{ width: `${cpuLoad}%` }}
-                  />
-                </div>
-              )}
-            </div>
+            <DeviceResourceCards deviceId={deviceId} resources={resources} />
 
             <div className="card p-4">
               <div className="flex items-center gap-2 mb-2">
-                <MemoryStick className="w-4 h-4 text-blue-500" />
-                <span className="text-xs font-medium text-gray-500 dark:text-slate-400">Memory</span>
-              </div>
-              <div className="text-2xl font-bold text-gray-900 dark:text-white">
-                {resources ? `${memPercent}%` : '—'}
-              </div>
-              {resources && (
-                <div className="text-xs text-gray-400 dark:text-slate-500 mt-1">
-                  {formatMB(memUsed)} / {formatMB(memTotal)}
-                </div>
-              )}
-            </div>
-
-            <div className="card p-4">
-              <div className="flex items-center gap-2 mb-2">
-                <Clock className="w-4 h-4 text-blue-500" />
+                <Clock className="w-4 h-4 text-blue-500" aria-hidden="true" />
                 <span className="text-xs font-medium text-gray-500 dark:text-slate-400">Uptime</span>
               </div>
-              <div className="text-xl font-bold text-gray-900 dark:text-white truncate">
-                {resources ? formatUptime(resources['uptime'] || '') : '—'}
+              <div className="text-2xl font-bold text-ink num-tab">
+                {uptime.length > 0 ? (
+                  <>
+                    <span className="sr-only">{uptime.map(({ value, unit }) => `${value} ${unit}${value === 1 ? '' : 's'}`).join(' ')}</span>
+                    <span aria-hidden="true" className="flex flex-wrap gap-x-2">
+                      {uptime.map(({ value, suffix }) => (
+                        <span key={suffix}>{value}<span className="text-sm font-medium text-ink-3">{suffix}</span></span>
+                      ))}
+                    </span>
+                  </>
+                ) : '—'}
               </div>
               {/* Time since it last booted, not availability (#326). */}
               {device.boot_at && (
-                <div className="text-xs text-gray-500 dark:text-slate-400 mt-0.5" title="Worked out from the device's uptime counter">
-                  since {formatDateTime(device.boot_at)}
-                </div>
+                <dl className="mt-2 border-t border-line-soft pt-2 break-words">
+                  <dt className="text-xs text-ink-3">Last boot</dt>
+                  <dd className="text-sm font-medium text-ink">
+                    <time dateTime={device.boot_at} title="Worked out from the device's uptime counter">
+                      {formatDateTime(device.boot_at)}
+                    </time>
+                  </dd>
+                </dl>
               )}
             </div>
 
             <div className="card p-4">
               <div className="flex items-center gap-2 mb-2">
-                <Activity className="w-4 h-4 text-blue-500" />
+                <Layers className="w-4 h-4 text-blue-500" aria-hidden="true" />
                 <span className="text-xs font-medium text-gray-500 dark:text-slate-400">Version</span>
               </div>
-              <div className="text-sm font-bold text-gray-900 dark:text-white">
-                {device.ros_version || '—'}
-              </div>
-              <div className="text-xs text-gray-400 dark:text-slate-500 mt-1">
-                {device.firmware_version || ''}
-              </div>
+              <dl className="break-words">
+                <div>
+                  <dt className="text-xs text-ink-3">RouterOS</dt>
+                  <dd className="text-2xl font-bold text-ink num-tab">{device.ros_version || '—'}</dd>
+                </div>
+                <div className="mt-2 border-t border-line-soft pt-2">
+                  <dt className="text-xs text-ink-3">RouterBOOT</dt>
+                  <dd className="text-sm font-semibold text-ink num-tab">{device.firmware_version || '—'}</dd>
+                </div>
+              </dl>
             </div>
           </div>
           )}
@@ -576,14 +558,18 @@ export default function DeviceDetailPage() {
       )}
 
       {shownTab === 'ports' && (
-        <SwitchPortDiagram
-          key={deviceId}
-          deviceId={deviceId}
-          deviceName={device?.name}
-          deviceModel={device?.model}
-          autoOpenBridge={autoOpenBridge ?? undefined}
-          onBridgeOpened={() => setAutoOpenBridge(null)}
-        />
+        <>
+          <SwitchPortDiagram
+            key={deviceId}
+            deviceId={deviceId}
+            deviceName={device?.name}
+            deviceModel={device?.model}
+            autoOpenBridge={autoOpenBridge ?? undefined}
+            onBridgeOpened={() => setAutoOpenBridge(null)}
+          />
+          {/* Port changes this switch will put back (#580); nothing when there are none. */}
+          <TimedChangesList deviceId={deviceId} openOnly asCard />
+        </>
       )}
       {shownTab === 'vlans' && (
         <VlansTab
@@ -602,10 +588,10 @@ export default function DeviceDetailPage() {
       {shownTab === 'firewall' && <FirewallTab deviceId={deviceId} deviceName={device.name} />}
       {shownTab === 'security' && <SecurityTab deviceId={deviceId} deviceName={device.name} onQuickRules={(family) => {
         const p = new URLSearchParams(searchParams);
+        p.set('tab', 'firewall');
         p.set('quick', 'input-basics');
         if (family === 'ipv6') p.set('family', 'ipv6'); else p.delete('family');
         setSearchParams(p, { replace: true });
-        setActiveTab('firewall');
       }} />}
       {shownTab === 'queues' && <QueuesTab deviceId={deviceId} />}
       {shownTab === 'connections' && <ConnectionsTab deviceId={deviceId} />}
@@ -614,7 +600,15 @@ export default function DeviceDetailPage() {
       {shownTab === 'config-history' && <ConfigHistoryTab deviceId={deviceId} />}
       {shownTab === 'export' && <ExportTab deviceId={deviceId} deviceName={device.name} />}
       {shownTab === 'hardware' && <HardwareTab deviceId={deviceId} />}
-      {shownTab === 'graphs' && <GraphsTab deviceId={deviceId} focus={graphFocus(searchParams.get('graph'))} />}
+      {shownTab === 'graphs' && (
+        <GraphsTab key={deviceId} deviceId={deviceId} focus={graphFocus(searchParams.get('graph'))}
+          at={graphTimestamp(searchParams.get('graphAt'))}
+          onClearTime={() => {
+            const params = new URLSearchParams(searchParams);
+            params.delete('graphAt');
+            setSearchParams(params, { replace: true });
+          }} />
+      )}
       {shownTab === 'radios' && <RadiosTab deviceId={deviceId} deviceStatus={device.status} />}
       {shownTab === 'alignment' && <AntennaAlignerTab key={deviceId} device={device} />}
       {shownTab === 'lte' && <LteTab deviceId={deviceId} />}

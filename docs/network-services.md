@@ -1,8 +1,9 @@
 # Network services
 
-DHCP, DNS, NTP, WireGuard, routing, tunnels and PPP, MLAG, logging, NetFlow and discovery, viewed across the fleet rather than
-one device at a time. **Network Services → Overview** is a table of which devices run what:
-search it, sort by any service, and click a row to open the device.
+Expand **Connectivity → Network Services** in the sidebar for DHCP, DNS, NTP,
+WireGuard, routing, tunnels and PPP, MLAG, logging, NetFlow, and discovery.
+**Overview** shows which devices run each service across the fleet. Search or sort
+the table, then select a row to open the device.
 
 The Overview and the NetFlow fleet view show what was last read from each device and when,
 refreshing anything older than ten minutes in the background; **Refresh** reads every device
@@ -152,11 +153,53 @@ session drops.
   is established; a connection with no session is *idle*, one still trying is *connecting*, and a
   disabled one is *disabled*.
 Adding a BGP connection on a device's Routing tab asks for the name, remote address, remote AS,
-role and local AS. On RouterOS 7.20 and later a connection belongs to a BGP instance, which
+role and local AS. On RouterOS 7 the remote AS can be left empty: the connection then takes the AS
+the peer gives, and the table shows it as *any*. RouterOS 6 needs it. On RouterOS 7.20 and later a connection belongs to a BGP instance, which
 carries the local AS: the device's instance is used (you choose when it has several), and on a
 device with none, one called `default` is created with the local AS you enter. On 7.0 to 7.19 the
 local AS goes on the connection itself, and on RouterOS 6 a peer is added. Before 0.59.1 adding a
 connection failed on 7.20 and later with *missing =instance=*.
+
+The form also takes the connection's other settings (#629): **Multihop** for a peer more than one
+hop away (a loopback, say), **BFD**, a **TCP MD5 password** (both ends need the same one), the
+**input and output filters**, picked from the route filter chains on the device (make one under
+**Route Filters** first), the **nexthop choice** (`default`, `force-self` or `propagate`), and,
+on RouterOS 7: the **advertised networks** (the address list whose networks are sent to the peer,
+`output.network`), the **local address** the connection is made from, and the **input and output
+affinity** (which CPU core handles the connection's routes). The pencil on a connection's row
+changes it: its name, peer, role and these settings. Its instance and local AS stay as they are.
+Clearing a filter, list, address or affinity removes it from the connection. Read-only accounts
+see the MD5 password masked.
+
+More settings (#629): **Default Originate** sends the peer a default route (never, always, or
+if-installed: only while this router has one), **Remove private AS** strips private AS numbers
+from the path sent to the peer, and on RouterOS 7 **Redistribute** picks the kinds of routes sent
+besides BGP's own (connected, static, OSPF and so on), **Accepted Prefixes** takes from the peer
+only the prefixes in an address list (`input.accept-nlri`), and **Keep sent attributes** keeps
+what was sent so a refresh doesn't need the routes again. RouterOS 6 peers have only the first
+two.
+
+**BGP Instances** (RouterOS 7.20 and later, #629) are listed above the connections, and can be
+added, changed (local AS, router ID, comment) and removed there. An instance can't be renamed,
+since its connections name it, and can't be removed while a connection still belongs to it:
+RouterOS would remove it anyway and leave the connection broken. Removing one asks you to type
+its name. OSPF instances are added on the **OSPF** sub-tab; one can't be removed while an area
+belongs to it, and removing one asks for its name too.
+
+The **BFD** sub-tab sets up BFD (RouterOS 7), which notices a dead link to a BGP or OSPF
+neighbour in well under a second: the interfaces it runs on (or all), optionally only for
+neighbours at some addresses, the minimum receive and send intervals and the multiplier (how
+many missed packets mean the neighbour is down). Below are its sessions. A BGP connection uses it
+with **BFD** ticked. On RouterOS 6 the tab shows the BFD interfaces and neighbours, read only.
+
+The Routing tab's sub-tabs follow the order a router is usually set up in: VRFs, Tables, Route
+Filters, IPv4 and IPv6 Routes, Rules, then the protocols, BFD, IS-IS, OSPF and BGP.
+The IPv4 and IPv6 route tables sort by any column: click its header, and again to reverse it
+(#638). Shift-click another header to sort by it as well, for example Table and then
+Destination. Up to three columns can be combined, and a small number shows each column's
+place. Shift-click a column that's already in the sort to reverse it; a plain click goes back
+to sorting by one column. Rows that are still equal stay in destination order. Addresses sort
+as addresses (10.2.0.0/16 before 10.10.0.0/16), and the choice is remembered in your browser.
 
 - **OSPF:** one row per neighbour. RouterOS forgets a neighbour once it stops hearing it, so the
   manager keeps the last row and marks it *down*. A neighbour gone for a week is dropped from the
@@ -214,7 +257,11 @@ which you get the settings to enter by hand. Operators and admins press **New tu
   or its IP Cloud name. The two sites' networks can't overlap.
 - **Who starts the tunnel.** The other end waits for it. With policy-based, an end without a fixed
   address (behind NAT, or with a dynamic one) has to be the one that starts; leave its address
-  empty and the two ends know each other by name instead.
+  empty and the two ends know each other by name instead. The same happens when the end that
+  starts has only a DNS name, such as its IP Cloud name, and the end that waits is a MikroTik:
+  RouterOS can't wait for a DNS name, so that end waits for any address, and its firewall still
+  takes IKE and ESP only from the name's address. A router can wait for any address for one
+  tunnel only.
 - **Links** (route-based). Each link is its own GRE interface with a small subnet of its own (a /30
   or /31; the first site takes the first address) and a distance. GRE keepalive (every 5 seconds)
   takes a link's interface down after 20 seconds without an answer, so the routes through it go
@@ -229,7 +276,11 @@ which you get the settings to enter by hand. Operators and admins press **New tu
   the group is used for PFS in phase 2 as well.
 
 **Show the plan** reads both devices and lists what each one gets, any problem that stops it, and
-what to know first. Then **Set up** applies one device at a time under [Change Guard](change-guard.md),
+what to know first. That includes a device that already sends the other site's networks somewhere
+else, through a route over another interface (a WireGuard tunnel to the same site, say) or
+because they overlap one of its own: their traffic can go that way instead of through the tunnel
+(#605). It only looks at routes in the main table: static routes, and routes to exactly those
+networks. Then **Set up** applies one device at a time under [Change Guard](change-guard.md),
 in the order shown: when MikroTik Manager reaches a device at an address in the networks the tunnel
 carries, that device goes first. **Review changes** shows exactly what both would be sent.
 
@@ -250,6 +301,54 @@ The firewall gets only what it needs:
 it), and **Remove** takes everything it added off each device, one at a time. Each end's state
 comes from the list below, and a tunnel that goes down raises the **Tunnel down** alert like any
 IPsec peer.
+
+### Site-to-site WireGuard
+
+**Site-to-site WireGuard**, on the same page, joins two routers with a WireGuard tunnel (from
+[@ronchan44](https://github.com/ronchan44)'s #626). Operators and admins press **New tunnel**:
+
+- **Name.** The interface on each router is `wg-<name>`. Each tunnel has its own, so a main
+  router with several sites gets one interface, and one tunnel, per site.
+- **Each site:** the router, its networks the other site reaches (with static routes; with OSPF
+  they come from OSPF), where the other end reaches it
+  (an IPv4 address or a DNS name, filled in from its internet side) and its listen port (13231
+  by default). Leave the address empty for a router behind NAT: it connects to the other end,
+  with a keepalive every 25 seconds so its NAT keeps the connection open, and the other end
+  waits for it. At least one end needs an address.
+- **Link subnet.** A /30 or /31 for the two ends of the tunnel, typed in (**Suggest** finds a free
+  one): the first site takes the first address, the second site the second.
+- **Routing.** *Static routes* adds routes on each router to the other's networks, through the
+  far end's link address, and its peer allows only those networks and that address. *OSPF* puts
+  the new interface in OSPF on each router (point-to-point, in its backbone area, or its only
+  area): both routers must already run OSPF, and the networks come from it, so the peer allows
+  any address.
+
+MikroTik Manager makes the keys: each router gets its private key with its interface, and
+MikroTik Manager keeps only the public keys. The second router's private key is kept, encrypted,
+until that router is set up, then dropped.
+
+**Show the plan** reads both routers and lists what each one gets, any problem that stops it (the
+link subnet or port already in use, no OSPF to join), and what to know first: an end reached at a
+private address, the far networks already routed elsewhere. **Set up** applies one router at a
+time under [Change Guard](change-guard.md), the router MikroTik Manager reaches through its own
+tunnel networks first. **Review changes** shows exactly what both would be sent, without the
+private keys.
+
+On each router it adds the interface, its address, the peer and, for static routing, the
+routes, all commented `mtm wireguard <name>`. The firewall gets only what it needs: WireGuard's
+UDP port accepted before the input chain's first drop rule where the router is reached (not on
+an end behind NAT), OSPF on the interface where OSPF runs, and a source NAT bypass before a NAT
+rule that would rewrite the tunnel's traffic.
+
+**Locked tunnels.** A tunnel MikroTik Manager reaches one of its routers through is locked by
+itself, and **Lock** locks any other. A locked tunnel can change only its networks, which is what
+its peers allow; it can't be removed or have anything else changed, here or under WireGuard on
+the router's page. **Unlock** frees one locked by hand. One MikroTik Manager reaches a router
+through stays locked.
+
+**Edit** changes a tunnel in place (its name and routers stay), and **Remove** takes everything
+it added off each router, one at a time. Each end's state is its last handshake, from the slow
+poll.
 
 ### ZeroTier
 
@@ -404,7 +503,7 @@ commands first. Script and mode files aren't offered yet.
 
 ### Installing a device
 
-A device that etherboots to a server is listed under **Devices seen**, with its model,
+A device that etherboots to a server is listed under **Devices Seen**, with its model,
 architecture and progress. The list refreshes every five seconds while it has devices in it.
 When the MAC address is one a managed device has, the device is named.
 **Reinstall…** starts the install. You can choose a version and packages, and it asks you to
@@ -442,7 +541,7 @@ Configuration of the exporters on each device, and the collector built into the 
 [Traffic analytics](traffic.md) for what is done with the data.
 
 The **Sessions** switch on each device keeps one row per connection from its flows, on
-**Security → [Sessions](sessions.md)**. It is MikroTik Manager's own setting; nothing is written
+**Security & Access → Security → [Sessions](sessions.md)**. It is MikroTik Manager's own setting; nothing is written
 to the device.
 
 ## Discovery and SNMP

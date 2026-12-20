@@ -183,7 +183,9 @@ export function targetQuery(command: string, params: Record<string, string>): { 
 /**
  * Edit requests that can be previewed. Explicit on purpose: a request is only
  * previewable when everything it changes goes through the RouterOS API, which
- * is what the preview intercepts. Anything else is refused, not half-previewed.
+ * is what the preview intercepts, or when the route records its own step and
+ * sends nothing while previewing (the UniFi actions). Anything else is
+ * refused, not half-previewed.
  */
 const PREVIEWABLE: [string, RegExp][] = [
   // Device tabs
@@ -194,7 +196,7 @@ const PREVIEWABLE: [string, RegExp][] = [
   ['PUT', /^\/api\/devices\/\d+\/services\/[^/]+$/],
   ['PUT', /^\/api\/devices\/\d+\/(system-config|clock|l3hw)$/],
   ['POST|PUT|DELETE', /^\/api\/devices\/\d+\/ip-addresses(\/[^/]+)?$/],
-  ['POST|PUT|DELETE', /^\/api\/devices\/\d+\/routing(\/(ospf\/instance|ospf\/area|bgp\/connection|tables|rules|filters\/rule|ipv6))?(\/[^/]+)?$/],
+  ['POST|PUT|DELETE', /^\/api\/devices\/\d+\/routing(\/(ospf\/instance|ospf\/area-range|ospf\/area|bgp\/connection|bgp\/instance|bfd|tables|rules|filters\/rule|ipv6))?(\/[^/]+)?$/],
   ['POST', /^\/api\/devices\/\d+\/routing\/filters\/rule\/[^/]+\/move$/],
   ['POST|PUT|DELETE', /^\/api\/devices\/\d+\/(vlans|bonds)(\/[^/]+)?$/],
   ['PUT', /^\/api\/devices\/\d+\/bridge\/[^/]+\/vlan-filtering$/],
@@ -211,8 +213,16 @@ const PREVIEWABLE: [string, RegExp][] = [
   ['POST', /^\/api\/network-services\/dhcp\/renumber$/],
   // Site-to-site IPsec (#469), one end at a time (device in ?deviceId=)
   ['POST', /^\/api\/ipsec-tunnels\/(apply|\d+\/remove)$/],
+  // Site-to-site WireGuard (#626), one end at a time (device in ?deviceId=)
+  ['POST', /^\/api\/wireguard-tunnels\/(apply|\d+\/remove)$/],
+  // Remote sites (#567): the hub's peer for a site, and its SSH forwarding
+  ['POST', /^\/api\/remote-sites$/],
+  ['POST', /^\/api\/remote-sites\/hubs\/\d+\/forwarding$/],
+  ['DELETE', /^\/api\/remote-sites\/\d+$/],
   // ZeroTier (#465), one router at a time (device in ?deviceId=)
   ['POST', /^\/api\/zerotier\/(apply|\d+\/remove)$/],
+  // Client isolation by port tag (#590), one device at a time (device in ?deviceId=)
+  ['POST', /^\/api\/client-isolation\/apply$/],
   // VRFs (#484), device in ?deviceId=
   ['POST|PUT|DELETE', /^\/api\/vrf(\/[^/]+)?$/],
   ['PUT', /^\/api\/network-services\/(dns|ntp|netflow)$/],
@@ -240,6 +250,10 @@ const PREVIEWABLE: [string, RegExp][] = [
   ['POST', /^\/api\/site-wifi\/apply$/],
   // CAPsMAN quick set (#438)
   ['POST', /^\/api\/wireless\/\d+\/capsman\/setup$/],
+  // UniFi devices: restart one, power-cycle a PoE port (the UniFi API, previewed by the route)
+  ['POST', /^\/api\/unifi\/devices\/\d+\/(restart|ports\/\d+\/power-cycle)$/],
+  // A timed change put back now (#580)
+  ['POST', /^\/api\/timed-changes\/\d+\/change-back$/],
 ];
 
 /** Paths under a previewable prefix that act rather than configure. */

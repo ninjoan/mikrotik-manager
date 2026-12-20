@@ -1010,6 +1010,32 @@ CREATE INDEX IF NOT EXISTS idx_command_schedules_due ON command_schedules(next_r
 ALTER TABLE command_runs ADD COLUMN IF NOT EXISTS schedule_id INTEGER REFERENCES command_schedules(id) ON DELETE SET NULL;
 ALTER TABLE command_runs ADD COLUMN IF NOT EXISTS note TEXT;
 
+-- Timed changes (#580): a port change the switch puts back by itself at
+-- revert_at, from a one-time scheduler entry MikroTik Manager adds. The row
+-- tracks it: scheduled, then done, failed or missed once checked; cancelled
+-- or removed (gone from the switch early) otherwise.
+CREATE TABLE IF NOT EXISTS timed_changes (
+  id                 SERIAL PRIMARY KEY,
+  device_id          INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  kind               VARCHAR(20) NOT NULL DEFAULT 'port.vlan',
+  port               VARCHAR(128) NOT NULL,
+  summary            TEXT NOT NULL,
+  revert_at          TIMESTAMPTZ NOT NULL,
+  scheduler_name     VARCHAR(64),
+  plan_json          JSONB NOT NULL,
+  bridge             VARCHAR(128),
+  status             VARCHAR(16) NOT NULL DEFAULT 'scheduled',
+  message            TEXT,
+  created_by         VARCHAR(50),
+  created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  checked_at         TIMESTAMPTZ,
+  finished_at        TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_timed_changes_open ON timed_changes(revert_at) WHERE status = 'scheduled';
+CREATE INDEX IF NOT EXISTS idx_timed_changes_device ON timed_changes(device_id);
+
 -- Zone-based firewall (#369 phase 2): the matrix, which RouterOS has no
 -- notion of, and the rules it compiled to at the last apply (for drift).
 CREATE TABLE IF NOT EXISTS firewall_zone_configs (
@@ -1164,6 +1190,20 @@ DO $$ BEGIN
 END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_credential_presets_site_name ON credential_presets (COALESCE(site_id, 0), name);
 CREATE INDEX IF NOT EXISTS idx_devices_site ON devices(site_id);
+-- An SSH key someone brings (#562): pasted on the device, or copied from a
+-- credential preset with the rest of its login, so many devices share one key.
+-- Encrypted like the passwords; the fingerprint is for showing which key.
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS ssh_private_key_encrypted TEXT;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS ssh_key_passphrase_encrypted TEXT;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS ssh_key_fingerprint VARCHAR(80);
+ALTER TABLE credential_presets ADD COLUMN IF NOT EXISTS ssh_private_key_encrypted TEXT;
+ALTER TABLE credential_presets ADD COLUMN IF NOT EXISTS ssh_key_passphrase_encrypted TEXT;
+ALTER TABLE credential_presets ADD COLUMN IF NOT EXISTS ssh_key_fingerprint VARCHAR(80);
+-- Quick maintenance from the top bar (D589): one site (every device in it, also
+-- ones added while it's on), who turned it on, and that it's the quick kind.
+ALTER TABLE maintenance_windows ADD COLUMN IF NOT EXISTS site_id INTEGER REFERENCES sites(id) ON DELETE CASCADE;
+ALTER TABLE maintenance_windows ADD COLUMN IF NOT EXISTS quick BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE maintenance_windows ADD COLUMN IF NOT EXISTS created_by VARCHAR(150);
 
 -- Config History snapshots that may hold secrets. RouterOS v6 exported them by
 -- default, so snapshots taken from v6 (or a device whose version was unknown)
@@ -1782,7 +1822,7 @@ CREATE TABLE IF NOT EXISTS routing_peers (
 
 -- Editing the map by hand (#260): a name and type for a neighbour discovery
 -- found (a PC it labelled a switch), the ports at each end of a hand-drawn
--- link, and a colour for any link.
+-- link, and a color for any link.
 CREATE TABLE IF NOT EXISTS topology_neighbour_overrides (
   ext_id      VARCHAR(160) PRIMARY KEY,
   name        VARCHAR(255),
@@ -1827,6 +1867,8 @@ ALTER TABLE firmware_rollouts ADD COLUMN IF NOT EXISTS post_template_name VARCHA
 -- No foreign key: a removed account must read as removed, not as a rollout from
 -- before this column, which has none and runs as it always did.
 ALTER TABLE firmware_rollouts ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER;
+-- When Cancel was pressed, so the page still says so after it's reloaded (#586).
+ALTER TABLE firmware_rollouts ADD COLUMN IF NOT EXISTS cancel_requested_at TIMESTAMPTZ;
 ALTER TABLE firmware_rollout_devices ADD COLUMN IF NOT EXISTS post_status VARCHAR(12);
 ALTER TABLE firmware_rollout_devices ADD COLUMN IF NOT EXISTS post_output TEXT;
 ALTER TABLE firmware_rollout_devices ADD COLUMN IF NOT EXISTS post_error TEXT;
@@ -2222,6 +2264,26 @@ CREATE TABLE IF NOT EXISTS ipsec_tunnels (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Site-to-site WireGuard tunnels MTM set up (#626): which devices a tunnel
+-- joins, the form's settings and both ends' public keys. A private key is
+-- kept, encrypted, only until its end has been set up. Locked by hand, or
+-- found carrying MTM's own connection to an end (managed_via).
+CREATE TABLE IF NOT EXISTS wireguard_tunnels (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  a_device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL,
+  b_device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL,
+  config JSONB NOT NULL,
+  public_keys JSONB NOT NULL DEFAULT '{}'::jsonb,
+  pending_keys JSONB NOT NULL DEFAULT '{}'::jsonb,
+  configured JSONB NOT NULL DEFAULT '{}'::jsonb,
+  locked BOOLEAN NOT NULL DEFAULT FALSE,
+  managed_via JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_by TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- Config snapshots only after a logged change (#461): when the device's log
 -- was last read, and the newest stored log line when the last export began.
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS logs_read_at TIMESTAMPTZ;
@@ -2273,6 +2335,30 @@ CREATE TABLE IF NOT EXISTS client_ip_sources (
 -- Where a client's address came from, when not from a MikroTik: 'snmp' may be
 -- replaced by the next SNMP read; a MikroTik's own reading clears it.
 ALTER TABLE clients ADD COLUMN IF NOT EXISTS ip_source VARCHAR(16);
+-- When this row's address was last reported, by the device or a fill (#628).
+-- A switch row keeps an address its device never reports again, and a
+-- client's current address is the one confirmed most recently.
+ALTER TABLE clients ADD COLUMN IF NOT EXISTS ip_seen_at TIMESTAMPTZ;
+-- What an SNMP device is (#607): only a gateway is a site's way out (internet,
+-- WAN, the client's path) and has its ARP read; every role is monitored. A
+-- source from before roles was a gateway.
+ALTER TABLE client_ip_sources ADD COLUMN IF NOT EXISTS role VARCHAR(8) NOT NULL DEFAULT 'gateway'
+  CHECK (role IN ('gateway', 'switch', 'ap', 'other'));
+-- A firewall's own API (#595), read alongside SNMP: OPNsense (key and
+-- secret), pfSense 26.07's built-in API (username and password) or the pfSense
+-- REST API package (key). Its ARP table and DHCP leases fill client addresses
+-- ('firewall' in clients.ip_source) and names. Secrets encrypted.
+ALTER TABLE client_ip_sources ADD COLUMN IF NOT EXISTS api_kind VARCHAR(16)
+  CHECK (api_kind IS NULL OR api_kind IN ('opnsense', 'pfsense', 'pfrest'));
+ALTER TABLE client_ip_sources ADD COLUMN IF NOT EXISTS api_url TEXT;
+ALTER TABLE client_ip_sources ADD COLUMN IF NOT EXISTS api_username TEXT;
+ALTER TABLE client_ip_sources ADD COLUMN IF NOT EXISTS api_key_encrypted TEXT;
+ALTER TABLE client_ip_sources ADD COLUMN IF NOT EXISTS api_secret_encrypted TEXT;
+ALTER TABLE client_ip_sources ADD COLUMN IF NOT EXISTS api_tls_verify BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE client_ip_sources ADD COLUMN IF NOT EXISTS api_last_read_at TIMESTAMPTZ;
+ALTER TABLE client_ip_sources ADD COLUMN IF NOT EXISTS api_last_found INTEGER;
+ALTER TABLE client_ip_sources ADD COLUMN IF NOT EXISTS api_last_filled INTEGER;
+ALTER TABLE client_ip_sources ADD COLUMN IF NOT EXISTS api_last_error TEXT;
 
 -- Site Wi-Fi (1.2): the SSIDs MTM writes onto every access point in a site.
 -- The password is encrypted like a device password.
@@ -2289,6 +2375,27 @@ CREATE TABLE IF NOT EXISTS site_wifi_networks (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (site_id, ssid)
 );
+-- More security choices for older and newer devices (Rich, 2026-12-08). The
+-- CHECK is replaced in this one statement; see alert_channels_type_check.
+ALTER TABLE site_wifi_networks DROP CONSTRAINT IF EXISTS site_wifi_networks_security_check;
+ALTER TABLE site_wifi_networks ADD CONSTRAINT site_wifi_networks_security_check
+  CHECK (security IN ('wpa', 'wpa-wpa2', 'wpa2', 'wpa2-wpa3', 'wpa3'));
+-- Site Wi-Fi radio settings: the channel width per band, set on every radio
+-- that carries the site's SSIDs. NULL leaves the radios as they are.
+CREATE TABLE IF NOT EXISTS site_wifi_settings (
+  site_id INTEGER PRIMARY KEY REFERENCES sites(id) ON DELETE CASCADE,
+  width_2ghz VARCHAR(16) CHECK (width_2ghz IN ('20', '20/40')),
+  width_5ghz VARCHAR(16) CHECK (width_5ghz IN ('20', '20/40', '20/40/80', '20/40/80/160')),
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+-- Roaming without CAPsMAN: band steering on the site's SSIDs, a signal
+-- below which a client is disconnected once so it can pick a nearer AP,
+-- 2.4 GHz spread over 1/6/11, and 5 GHz off radar channels.
+ALTER TABLE site_wifi_settings ADD COLUMN IF NOT EXISTS band_steering BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE site_wifi_settings ADD COLUMN IF NOT EXISTS roam_signal SMALLINT CHECK (roam_signal BETWEEN -90 AND -60);
+ALTER TABLE site_wifi_settings ADD COLUMN IF NOT EXISTS channels_2ghz VARCHAR(16) CHECK (channels_2ghz IN ('spread'));
+ALTER TABLE site_wifi_settings ADD COLUMN IF NOT EXISTS avoid_dfs BOOLEAN NOT NULL DEFAULT FALSE;
 
 -- VPN users as clients (Discussion #486): client_type 'vpn', keyed
 -- vpn-<hash> instead of a MAC; what the VPN server says about the session.
@@ -2303,6 +2410,328 @@ CREATE TABLE IF NOT EXISTS rogue_trusted_ssids (
   trusted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (site_id, ssid)
 );
+
+-- Alert channels per site (Discussion #589): a channel limited to some sites
+-- gets only their alerts. Empty or NULL is every alert, as before.
+ALTER TABLE alert_channels ADD COLUMN IF NOT EXISTS site_ids INTEGER[];
+-- Alert channels per alert type (Discussion #589): a channel limited to some
+-- alert types gets only those. Empty or NULL is every type, as before.
+ALTER TABLE alert_channels ADD COLUMN IF NOT EXISTS event_types TEXT[];
+
+-- Port tags (#590): named, colored tags kept in the manager, put on ports of
+-- any device. Nothing is written to the router. port_color_mode chooses what
+-- the device's faceplate colors its ports by: off, their tags, or their VLANs.
+CREATE TABLE IF NOT EXISTS port_tags (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  color TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS port_tag_assignments (
+  tag_id INTEGER NOT NULL REFERENCES port_tags(id) ON DELETE CASCADE,
+  device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  interface TEXT NOT NULL,
+  PRIMARY KEY (tag_id, device_id, interface)
+);
+CREATE INDEX IF NOT EXISTS port_tag_assignments_device ON port_tag_assignments (device_id);
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS port_color_mode TEXT NOT NULL DEFAULT 'off'
+  CHECK (port_color_mode IN ('off', 'tags', 'vlans'));
+-- Bridges and 802.1X as port colors too (#631).
+ALTER TABLE devices DROP CONSTRAINT IF EXISTS devices_port_color_mode_check;
+ALTER TABLE devices ADD CONSTRAINT devices_port_color_mode_check
+  CHECK (port_color_mode IN ('off', 'tags', 'vlans', 'bridges', 'dot1x'));
+-- Client isolation (#590): the bridge horizon every port with this tag gets,
+-- so clients on them can't reach each other. Turned off, the horizon stays
+-- here so the ports still carrying it can be cleared, and only those.
+ALTER TABLE port_tags ADD COLUMN IF NOT EXISTS isolation_horizon BIGINT
+  CHECK (isolation_horizon IS NULL OR isolation_horizon BETWEEN 1 AND 4294967295);
+ALTER TABLE port_tags ADD COLUMN IF NOT EXISTS isolation_on BOOLEAN NOT NULL DEFAULT FALSE;
+-- VLAN colors (#590): a color picked for a VLAN ID, used for it on every
+-- device's faceplate instead of the one worked out from the ID.
+CREATE TABLE IF NOT EXISTS vlan_colors (
+  vlan_id INTEGER PRIMARY KEY CHECK (vlan_id BETWEEN 1 AND 4094),
+  color TEXT NOT NULL
+);
+-- Bridge colors (#642): the same for bridges, by name, so "bridge" has the
+-- color picked for it on every device.
+CREATE TABLE IF NOT EXISTS bridge_colors (
+  name TEXT PRIMARY KEY CHECK (char_length(name) BETWEEN 1 AND 64),
+  color TEXT NOT NULL
+);
+-- Client isolation by VLAN (#590): every access port whose untagged VLAN is
+-- this one gets the horizon, like a port tag's. Written from the Client
+-- Isolation page, one device at a time.
+CREATE TABLE IF NOT EXISTS vlan_isolation (
+  vlan_id INTEGER PRIMARY KEY CHECK (vlan_id BETWEEN 1 AND 4094),
+  isolation_horizon BIGINT CHECK (isolation_horizon IS NULL OR isolation_horizon BETWEEN 1 AND 4294967295),
+  isolation_on BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+-- UniFi consoles (1.2): a UniFi OS console's own Network API, read with an
+-- API key made on the console. One row per console and UniFi site; it brings
+-- its adopted devices (unifi_devices) and their clients (unifi_clients). The
+-- site's networks, Wi-Fi, WANs, VPN servers and firewall are kept as read.
+CREATE TABLE IF NOT EXISTS unifi_consoles (
+  id SERIAL PRIMARY KEY,
+  site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+  name TEXT,
+  url TEXT NOT NULL,
+  unifi_site_id TEXT NOT NULL,
+  unifi_site_name TEXT,
+  key_encrypted TEXT NOT NULL,
+  tls_verify BOOLEAN NOT NULL DEFAULT FALSE,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  app_version TEXT,
+  config JSONB,
+  config_read_at TIMESTAMPTZ,
+  last_read_at TIMESTAMPTZ,
+  last_error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (url, unifi_site_id)
+);
+-- One adopted device as its console last reported it. "quiet": offline when
+-- first seen, so it raises no alert until it has been online once.
+CREATE TABLE IF NOT EXISTS unifi_devices (
+  id SERIAL PRIMARY KEY,
+  console_id INTEGER NOT NULL REFERENCES unifi_consoles(id) ON DELETE CASCADE,
+  unifi_id TEXT NOT NULL,
+  mac VARCHAR(17),
+  ip TEXT,
+  name TEXT NOT NULL,
+  model TEXT,
+  role VARCHAR(8) NOT NULL CHECK (role IN ('gateway', 'switch', 'ap', 'other')),
+  state TEXT NOT NULL,
+  online BOOLEAN NOT NULL DEFAULT FALSE,
+  quiet BOOLEAN NOT NULL DEFAULT FALSE,
+  firmware TEXT,
+  firmware_updatable BOOLEAN NOT NULL DEFAULT FALSE,
+  uplink_unifi_id TEXT,
+  ports JSONB NOT NULL DEFAULT '[]'::jsonb,
+  radios JSONB NOT NULL DEFAULT '[]'::jsonb,
+  lags JSONB NOT NULL DEFAULT '[]'::jsonb,
+  stats JSONB,
+  clients INTEGER NOT NULL DEFAULT 0,
+  first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  online_changed_at TIMESTAMPTZ,
+  UNIQUE (console_id, unifi_id)
+);
+CREATE INDEX IF NOT EXISTS unifi_devices_mac ON unifi_devices (mac);
+-- The clients a console reports connected now, replaced on every read.
+CREATE TABLE IF NOT EXISTS unifi_clients (
+  console_id INTEGER NOT NULL REFERENCES unifi_consoles(id) ON DELETE CASCADE,
+  mac VARCHAR(17) NOT NULL,
+  ip TEXT,
+  name TEXT,
+  wired BOOLEAN NOT NULL,
+  uplink_unifi_id TEXT,
+  connected_at TIMESTAMPTZ,
+  seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (console_id, mac)
+);
+CREATE INDEX IF NOT EXISTS unifi_clients_mac ON unifi_clients (mac);
+
+-- IPAM: subnets and reservations. Subnets are mostly discovered (managed
+-- routers' interface addresses, SNMP gateways); a row here is one added by
+-- hand, or a discovered one's name, VLAN and notes. site_id NULL is "no site".
+CREATE TABLE IF NOT EXISTS ipam_subnets (
+  id SERIAL PRIMARY KEY,
+  site_id INTEGER REFERENCES sites(id) ON DELETE CASCADE,
+  cidr CIDR NOT NULL,
+  name TEXT,
+  vlan_id INTEGER CHECK (vlan_id BETWEEN 1 AND 4094),
+  gateway INET,
+  notes TEXT,
+  manual BOOLEAN NOT NULL DEFAULT TRUE,
+  hidden BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ipam_subnets_site_cidr ON ipam_subnets (COALESCE(site_id, 0), cidr);
+-- Reservations: MTM's own (a printer with a fixed address), and a copy of
+-- every static DHCP lease on a managed router, kept even if the lease goes,
+-- so a change on the router shows as a difference.
+CREATE TABLE IF NOT EXISTS ipam_reservations (
+  id SERIAL PRIMARY KEY,
+  site_id INTEGER REFERENCES sites(id) ON DELETE CASCADE,
+  address INET NOT NULL,
+  mac TEXT,
+  name TEXT,
+  note TEXT,
+  source TEXT NOT NULL DEFAULT 'mtm' CHECK (source IN ('mtm', 'dhcp')),
+  device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL,
+  dhcp_server TEXT,
+  on_router BOOLEAN,
+  router_mac TEXT,
+  router_name TEXT,
+  seen_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ipam_reservations_site_address ON ipam_reservations (COALESCE(site_id, 0), address);
+-- The networks an SNMP gateway reports (IP-MIB address table): a third-party
+-- firewall's VLANs and their gateways.
+CREATE TABLE IF NOT EXISTS gateway_networks (
+  source_id INTEGER NOT NULL REFERENCES client_ip_sources(id) ON DELETE CASCADE,
+  cidr CIDR NOT NULL,
+  gateway INET,
+  iface TEXT,
+  vlan_id INTEGER,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (source_id, cidr)
+);
+
+-- IPv6 for IPAM: routers' own IPv6 addresses (like ip_addresses_jsonb), and
+-- the IPv6 neighbours (clients) routers and SNMP gateways see, address and
+-- MAC. Link-local ones aren't kept. A day unseen and a neighbour is dropped.
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS ipv6_addresses_jsonb JSONB;
+CREATE TABLE IF NOT EXISTS ipv6_neighbors (
+  site_id     INTEGER REFERENCES sites(id) ON DELETE CASCADE,
+  address     INET NOT NULL,
+  mac         VARCHAR(17) NOT NULL,
+  device_id   INTEGER REFERENCES devices(id) ON DELETE CASCADE,
+  source_id   INTEGER REFERENCES client_ip_sources(id) ON DELETE CASCADE,
+  iface       VARCHAR(64),
+  seen_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ipv6_neighbors_key ON ipv6_neighbors (COALESCE(device_id, 0), COALESCE(source_id, 0), address, mac);
+CREATE INDEX IF NOT EXISTS ipv6_neighbors_site ON ipv6_neighbors (site_id, seen_at);
+
+-- An SNMP gateway's own status (any brand): system information, interfaces
+-- with their counters and rates, CPU and memory, as last read. Graphs go to
+-- InfluxDB (gateway_iface, gateway_health).
+CREATE TABLE IF NOT EXISTS gateway_status (
+  source_id   INTEGER PRIMARY KEY REFERENCES client_ip_sources(id) ON DELETE CASCADE,
+  status      JSONB NOT NULL,
+  read_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Country and AS address lists (#594): a RouterOS address-list MikroTik
+-- Manager fills from its IP-to-ASN database on the chosen routers. Entries it
+-- adds carry the comment mtm-geo; others in the same list are left alone.
+CREATE TABLE IF NOT EXISTS geo_address_lists (
+  id          SERIAL PRIMARY KEY,
+  name        VARCHAR(63) NOT NULL UNIQUE,
+  kind        TEXT NOT NULL CHECK (kind IN ('country', 'asn')),
+  codes       TEXT[] NOT NULL,
+  family      TEXT NOT NULL DEFAULT 'ipv4' CHECK (family IN ('ipv4', 'ipv6', 'both')),
+  notes       TEXT,
+  -- Being deleted: its entries are coming off its routers first.
+  deleting    BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS geo_address_list_devices (
+  list_id     INTEGER NOT NULL REFERENCES geo_address_lists(id) ON DELETE CASCADE,
+  device_id   INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  -- pending: not written yet; removing: taking its entries off before it goes.
+  state       TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'running', 'done', 'failed', 'removing')),
+  entries     INTEGER,
+  added       INTEGER,
+  removed     INTEGER,
+  progress    INTEGER,
+  total       INTEGER,
+  error       TEXT,
+  started_at  TIMESTAMPTZ,
+  synced_at   TIMESTAMPTZ,
+  PRIMARY KEY (list_id, device_id)
+);
+
+-- Floor plans: a site's floors, each an uploaded plan (PNG or JPEG) or a
+-- satellite view (the centre and zoom it opens at), with things placed on them.
+CREATE TABLE IF NOT EXISTS floor_plans (
+  id            SERIAL PRIMARY KEY,
+  site_id       INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+  name          VARCHAR(100) NOT NULL,
+  position      INTEGER NOT NULL DEFAULT 0,
+  kind          TEXT NOT NULL CHECK (kind IN ('image', 'satellite')),
+  image         BYTEA,
+  image_type    TEXT CHECK (image_type IN ('image/png', 'image/jpeg')),
+  image_width   INTEGER,
+  image_height  INTEGER,
+  center_lat    NUMERIC(10,7),
+  center_lng    NUMERIC(10,7),
+  zoom          NUMERIC(4,2),
+  created_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_floor_plans_site ON floor_plans(site_id, position);
+-- What's placed on a floor, once per site: a managed device, an SNMP gateway
+-- (by address, as the Gateways page shows it), a node drawn on the topology,
+-- a neighbour discovery saw (by its topology id, name kept), or a label.
+-- x and y: a fraction of the plan's width and height, or longitude and latitude.
+CREATE TABLE IF NOT EXISTS floor_plan_pins (
+  id              SERIAL PRIMARY KEY,
+  floor_id        INTEGER NOT NULL REFERENCES floor_plans(id) ON DELETE CASCADE,
+  site_id         INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+  kind            TEXT NOT NULL CHECK (kind IN ('device', 'gateway', 'node', 'external', 'label')),
+  device_id       INTEGER REFERENCES devices(id) ON DELETE CASCADE,
+  gateway_address VARCHAR(255),
+  node_id         INTEGER REFERENCES topology_nodes(id) ON DELETE CASCADE,
+  external_ref    VARCHAR(160),
+  name            VARCHAR(255),
+  x               DOUBLE PRECISION NOT NULL,
+  y               DOUBLE PRECISION NOT NULL,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_floor_plan_pins_floor ON floor_plan_pins(floor_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_floor_pin_device ON floor_plan_pins(device_id) WHERE device_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_floor_pin_gateway ON floor_plan_pins(site_id, lower(gateway_address)) WHERE gateway_address IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_floor_pin_node ON floor_plan_pins(node_id) WHERE node_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_floor_pin_external ON floor_plan_pins(site_id, external_ref) WHERE external_ref IS NOT NULL;
+
+-- Binary RouterOS backups next to the .rsc exports (#641). A binary backup
+-- holds the whole configuration, so it's always encrypted on disk and only
+-- admins can download it; it can't be shown, compared or restored from MTM.
+ALTER TABLE backups ADD COLUMN IF NOT EXISTS format VARCHAR(10) NOT NULL DEFAULT 'rsc';
+ALTER TABLE backups ADD COLUMN IF NOT EXISTS password_protected BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE TABLE IF NOT EXISTS backup_binary_settings (
+  id                 INTEGER PRIMARY KEY CHECK (id = 1),
+  password_encrypted TEXT,
+  updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- The managed router a jump host is (#567): a device reached through it, its
+-- own or its site's default, with no way up of its own on the map, has that
+-- router as its way up for alerts, so a hub that's down is one alert rather
+-- than one per site. Deleting the router just forgets it. Checked at the end
+-- of a configuration restore (DEFERRABLE): jump hosts go in before devices.
+ALTER TABLE jump_hosts ADD COLUMN IF NOT EXISTS device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL DEFERRABLE;
+
+-- Remote sites (#567): a router behind NAT that dials a hub over WireGuard.
+-- One row per site: the peer MikroTik Manager added on the hub (found again
+-- by its public key; the site's private key is never stored), the tunnel
+-- address it was given, and the device once it is added. A hub with sites
+-- can't be deleted (no ON DELETE): its peers would be left behind untracked,
+-- so the sites are removed first, each taking its peer off the hub. Removing
+-- the site's device, its jump host or its site just forgets them here. All
+-- checked at the end of a configuration restore (DEFERRABLE).
+CREATE TABLE IF NOT EXISTS remote_sites (
+  id                 SERIAL PRIMARY KEY,
+  name               VARCHAR(100) NOT NULL,
+  hub_device_id      INTEGER NOT NULL REFERENCES devices(id) DEFERRABLE,
+  wg_interface       VARCHAR(64) NOT NULL,
+  tunnel_address     VARCHAR(18) NOT NULL,
+  hub_tunnel_address VARCHAR(18) NOT NULL,
+  hub_endpoint       VARCHAR(255),
+  public_key         VARCHAR(44) NOT NULL UNIQUE,
+  site_id            INTEGER REFERENCES sites(id) ON DELETE SET NULL DEFERRABLE,
+  jump_host_id       INTEGER REFERENCES jump_hosts(id) ON DELETE SET NULL DEFERRABLE,
+  device_id          INTEGER UNIQUE REFERENCES devices(id) ON DELETE SET NULL DEFERRABLE,
+  created_by         VARCHAR(150),
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+-- Two sites on one hub interface never share an address, even when two
+-- admins add them at once.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_remote_sites_address
+  ON remote_sites (hub_device_id, wg_interface, (split_part(tunnel_address, '/', 1)));
+-- When a request started adding the site's router as a device (#567), so a
+-- second one is refused meanwhile without holding a lock through the router's
+-- login check. Cleared when it ends; one left by a crash lapses after five
+-- minutes.
+ALTER TABLE remote_sites ADD COLUMN IF NOT EXISTS adding_since TIMESTAMPTZ;
 `;
 
 const DEFAULT_SETTINGS = [
@@ -2383,7 +2812,7 @@ const DEFAULT_SETTINGS = [
   // Geocoding and map tiles are third-party requests that also disclose device
   // locations. Off-switch for isolated networks (issue #106).
   { key: 'maps_enabled', value: true },
-  // Dark Site Mode: every other feature that reaches the internet. All on by
+  // Local-Only Mode: every other feature that reaches the internet. All on by
   // default; an isolated site turns off what it needs to (#159).
   { key: 'update_check_enabled', value: true },
   { key: 'device_update_check_enabled', value: true },

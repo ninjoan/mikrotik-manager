@@ -275,6 +275,38 @@ export function buildAdoptionOps(opts: {
   return ops;
 }
 
+/**
+ * The shortest password adoption will set on a device that has none (#648).
+ * RouterOS itself takes any length, an empty one included, which is the
+ * problem being fixed.
+ */
+export const MIN_NEW_PASSWORD = 8;
+
+/**
+ * What's wrong with a new password for a device that has none, or null.
+ * The dialog shows the same rules before anything is sent.
+ */
+export function newPasswordProblem(pw: unknown): string | null {
+  if (typeof pw !== 'string' || !pw) return 'A device with no password needs a new password, set as it is adopted';
+  if (pw.length < MIN_NEW_PASSWORD) return `The new password needs at least ${MIN_NEW_PASSWORD} characters`;
+  return null;
+}
+
+/**
+ * Give the login user a password (#648). Older units, and any unit reset
+ * without a printed password, come up as `admin` with none; adoption sets
+ * one before it changes anything else, so the device is never on the network
+ * with an address and no password.
+ */
+export function setPasswordOp(username: string, password: string): RestOp {
+  return {
+    method: 'post',
+    path: 'user/set',
+    body: { numbers: username, password },
+    describe: `set a password for ${username}`,
+  };
+}
+
 /** `Authorization` and `Content-Type`, in the single comma-joined string fetch expects. */
 export function fetchAuthHeader(username: string, password: string): string {
   const basic = Buffer.from(`${username}:${password}`).toString('base64');
@@ -525,6 +557,8 @@ export function buildPlanOps(opts: {
   plan: AddressPlan;
   bridge?: string;
   identity?: string;
+  /** Interface lists the bridge is in (LAN, on the factory config), from `bridgeLists`. */
+  bridgeLists?: string[];
 }): RestOp[] {
   const bridge = opts.bridge || 'bridge';
   const iface = planInterface(opts.plan, bridge);
@@ -545,6 +579,17 @@ export function buildPlanOps(opts: {
       },
       describe: `create VLAN ${opts.plan.vlanId} interface on ${bridge}`,
     });
+    // The factory firewall only lets in management from the LAN list, which
+    // the bridge is in but a new VLAN interface isn't: without this the
+    // device answers ping on its new address and drops everything else (#633).
+    for (const list of opts.bridgeLists ?? []) {
+      ops.push({
+        method: 'put',
+        path: 'interface/list/member',
+        body: { list, interface: iface, comment: ADOPTED_COMMENT },
+        describe: `add ${iface} to the ${list} interface list`,
+      });
+    }
   }
 
   if (opts.plan.mode === 'dhcp') {
@@ -588,6 +633,20 @@ export function buildPlanOps(opts: {
     });
   }
   return ops;
+}
+
+/**
+ * The interface lists the bridge is a member of, from `/interface/list/member`,
+ * so a management VLAN on it can be put in the same ones (#633). Dynamic and
+ * disabled rows don't count, and nor do the built-in lists (`all`, `none`,
+ * `dynamic`, `static`), which can't have members added.
+ */
+export function bridgeLists(rows: { list?: string; interface?: string; dynamic?: string; disabled?: string }[], bridge = 'bridge'): string[] {
+  const builtin = new Set(['all', 'none', 'dynamic', 'static']);
+  const lists = rows
+    .filter((r) => r.interface === bridge && r.list && r.dynamic !== 'true' && r.disabled !== 'true' && !builtin.has(r.list))
+    .map((r) => r.list as string);
+  return [...new Set(lists)];
 }
 
 /**

@@ -1,6 +1,7 @@
 # Clients
 
-Every device seen on the network, where it is connected, and what it has been doing.
+Open **Inventory → Clients** to see clients on the network, where they are connected,
+and what they have been doing.
 
 ## Where the data comes from
 
@@ -57,6 +58,19 @@ device's own, no other device in the fleet has it, and it calls itself by that d
 The path then goes on in the other site. If you can't see that site, the step shows the name
 discovery heard, marked **in a site you can't see**, and the path stops there.
 
+Where the site has an [SNMP device](gateways.md) with the Gateway role and discovery shows it cabled to the top of
+the path, the path goes on past the top: the gateway, with the ports at each end, and then
+**Internet**. The gateway is the neighbour whose address is one of the gateway's own (the
+address it's polled at, or one of its networks' gateway addresses), or whose name is its SNMP
+system name when no other SNMP device in the site shares it. An SNMP switch or access point is
+never taken for the way out. The arrow to the internet is the gateway's WAN, the interface it reports a public
+address on, and the address is under **Internet** with the ISP that owns it and its AS number,
+from the same IP-to-ASN database that names traffic destinations (nothing is looked up online).
+A WAN the gateway reports down says so.
+A gateway behind an ISP modem or carrier-grade NAT has no public address, so **Internet**
+shows none. Without a discovered link to the gateway the path stops where it did: it doesn't
+guess at a cable no one saw.
+
 A client seen only on uplinks, behind equipment the manager doesn't manage, is placed on the
 device deepest in the tree that sees it on a port leading down, rather than on one that sees it
 on its way up (its root port, or a link to a device a tier above).
@@ -88,8 +102,12 @@ People connected to a router's VPN server are clients too, with a key icon and t
 **VPN**. They come from the five-minute poll, from what the router already reports:
 
 - **L2TP, SSTP, OpenVPN and PPTP**: each user in **PPP → Active Connections**, by user name. The
-  same user over L2TP one day and SSTP the next is one client. PPPoE subscribers aren't VPN users
-  and aren't listed; they're under PPP on the device page.
+  same user over L2TP one day and SSTP the next is one client.
+- **PPPoE**: each subscriber connected to a PPPoE server on the router, by user name, with the
+  type **PPPoE** and their session's `<pppoe-name>` interface as the port. On a PPPoE
+  concentrator the subscribers have no ARP entries, so without this their traffic all went to
+  **Unattributed (local)** (Discussion #507). A large concentrator lists every subscriber who's
+  connected.
 - **IPsec**: a road warrior given an address by mode-config, by its XAuth user or identity.
   Site-to-site peers aren't users.
 - **WireGuard**: a peer whose allowed addresses are all single hosts (`/32` or `/128`) and which
@@ -160,7 +178,7 @@ name for it, so some places showed the vendor instead; updating fills those in. 
 within a site: a client seen in two sites can have a different name in each.
 
 A client with no DHCP hostname (a fixed address, say) can be named from reverse DNS:
-**Settings → General → Enable reverse DNS** looks up its address with the manager's own resolver
+**Settings → Polling → Reverse DNS Lookup** looks up its address with the manager's own resolver
 every 5 minutes, 50 addresses at a time, and uses the name it finds as the client's hostname.
 It's off by default, because it sends client addresses to that resolver. An address with no
 name is asked again after six hours, so the rest of the list is worked through rather than the

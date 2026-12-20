@@ -7,9 +7,15 @@ a stopping point before a bad build reaches everything.
 
 ## The Firmware page
 
-**Fleet Versions** lists each device's RouterOS, the latest on its channel, and RouterBOOT.
+Open **Operations → Firmware**. **Fleet Versions** lists each device's RouterOS,
+the latest on its channel, and RouterBOOT.
 Devices with nothing to install are hidden by default; **Show up-to-date (N)** brings them
 back, and the choice is remembered.
+
+**Not known** in the Status column means the device's own update check reported no newest
+version (#586), so it may well be out of date. It usually means the device can't reach
+MikroTik's update server: an x86 or CHR without internet access, a DNS problem, or an update
+channel it can't reach. These devices aren't counted as up to date and aren't hidden.
 
 The filter narrows the table by name, address, site, model, identity, type, version or tag
 (#523); every word typed has to match, in any order. **Select all updatable** replaces the
@@ -129,8 +135,13 @@ Open it from **Firmware → Package mirror**.
    card, USB stick or NVMe drive. See [Keeping packages on a disk](#keeping-packages-on-a-disk).
 3. **Address devices reach it on.** Leave it blank to use the address the manager uses. Set
    it when devices reach the server some other way (NAT, a VPN, another interface).
-4. **Versions kept** (1–5, default 3), the **release channel** (stable or long-term), and
-   whether new releases are fetched automatically.
+4. **Versions kept** (1–5, default 3), the **release channel** (stable, long-term or
+   testing), and whether new releases are fetched automatically.
+
+A mirror on **testing** holds MikroTik's release candidates and betas (7.26rc1, say). Only
+devices whose own update channel is testing or development are offered them, as an update or
+in a rollout from the mirror; to the others the mirror has nothing newer. For a site where some
+devices are on testing and the rest on stable, give the testing ones their own site and mirror.
 
 Setting it up creates a login named `mtm-mirror` on the server, with a password only the
 manager knows, in a group of its own (also `mtm-mirror`). Devices use it to fetch packages
@@ -195,7 +206,7 @@ A device whose mirror holds a newer version than it runs counts as having an upd
 everywhere in the manager: the Dashboard, the device list, alerts and reports, not only
 the Firmware page. That matters for devices with no internet, whose own check with
 MikroTik finds nothing. The manager looks within about ten minutes of a sync or of a device
-joining the mirror, without contacting any device, so it works in Dark Site Mode too.
+joining the mirror, without contacting any device, so it works in Local-Only Mode too.
 **Install & Reboot** on a device's page installs from MikroTik's servers. For a device that
 can only get the update from the mirror, it says so; upgrade it with a rollout instead.
 
@@ -322,9 +333,12 @@ manager got to it, which could mean rebooting devices in the middle of the day.
 Devices already belonging to an unfinished rollout are refused by name when you try
 to create another for them, before anything is written.
 
-**Cancelling never interrupts an in-flight flash.** It stops before the *next* device,
-because interrupting a device mid-write is how you brick it. The UI says so when you
-press the button — the currently upgrading device will finish first.
+**Cancelling never interrupts an in-flight flash.** No more devices start. A device still
+downloading its image has the download stopped on the device and isn't rebooted (#586):
+nothing installs before the reboot, so that's safe, and it stays on its version. A device
+already rebooting into its new version finishes first, because interrupting a device
+mid-write is how you brick it. The page says **Cancelling** until the rollout has stopped,
+also after you leave the page and come back.
 
 ## If the manager restarts mid-rollout
 

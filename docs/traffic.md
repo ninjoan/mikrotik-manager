@@ -1,6 +1,7 @@
 # Traffic analytics
 
-Per-client and per-protocol traffic, from a NetFlow collector built into the platform.
+Open **Monitor → Traffic** for per-client and per-protocol traffic from the built-in
+NetFlow collector.
 
 ## The collector
 
@@ -26,8 +27,8 @@ exporting through a firewall), flows arrive from the NAT gateway's address inste
 router's, and match no device. NetFlow has no authentication, so taking flows from addresses
 that aren't managed devices lets anything that can reach UDP 2055 send traffic figures.
 
-That is controlled by **Accept flows from unidentified exporters** on **Network Services →
-NetFlow** (fleet admins only):
+Fleet admins control this with **Accept flows from unidentified exporters** under
+**Connectivity → Network Services → NetFlow**.
 
 - **Off** (the default for new installs): such flows are refused, and the page lists the
   addresses being refused so missing traffic isn't a mystery.
@@ -48,7 +49,7 @@ NetFlow packet carries that time, and polling records it for each device. Its fl
 counted under its own name and site, as if they came from its address. Two routers that booted
 within 10 seconds of each other stay unidentified.
 
-**Network Services → NetFlow** configures the exporters and the collector.
+**Connectivity → Network Services → NetFlow** configures the exporters and the collector.
 
 ## What it shows
 
@@ -61,7 +62,14 @@ within 10 seconds of each other stay unidentified.
 | **Time series** | Throughput across the selected range |
 
 Top Talkers can be filtered by IP, name, MAC or vendor, and sorted. Selecting a client opens
-its detail page — see [Clients](clients.md).
+what it did in the range, on the same page (#524): its traffic over time, and tabs for its
+**Protocols**, **Applications**, **Where it goes** and **Names looked up**. Select a protocol to
+see where that protocol's traffic went. **Open client** goes to its detail page (see
+[Clients](clients.md)); selecting the client again closes it. **Unattributed (local)** opens the
+same way.
+
+On the Dashboard, select the **Top Talkers** title or its chevron to open **Traffic**. Other linked card titles open the matching page, e.g. **Connected Clients** for **Clients**
+and **Activity** for **Events** with the same severity filters.
 
 **Unattributed (local)** is traffic whose local end is a private, CGNAT or link-local address
 that MikroTik Manager can't match to a client it knows in that site, such as a host it hasn't
@@ -90,7 +98,7 @@ Steam, Microsoft 365, Windows Update and over 50 others (#524). RouterOS can't l
 connection, so this is best effort, from where the traffic went:
 
 1. **The names clients looked up** for the address, from an
-   [AdGuard Home or Pi-hole source](#names-looked-up-adguard-home-and-pi-hole) or the routers'
+   [AdGuard Home, Pi-hole or Technitium source](#names-looked-up-adguard-home-pi-hole-and-technitium) or the routers'
    DNS caches. `rr3---sn-abc.googlevideo.com` is YouTube; `docs.google.com` is Google
    Workspace; the most specific name wins.
 2. **Who owns the address**, for companies whose networks carry only their own service:
@@ -107,7 +115,7 @@ client used too little to keep one by one, shows as a total at the bottom.
 
 ### On a device's page
 
-A device's **Overview** tab shows **Top traffic**: its five busiest clients, protocols and
+A device's **Overview** tab shows **Top Traffic**: its five busiest clients, protocols and
 [applications](#applications) over 1h, 24h or 7d, each with a bar for its share of the busiest one (#524). NetFlow
 records traffic by client and site, not by the router that exported it, so:
 
@@ -122,8 +130,8 @@ such as with NetFlow off or no clients on the device.
 
 To look into a spike, drag across it on the **Network Traffic** or **Inbound Packets** chart
 (from [@ronchan44](https://github.com/ronchan44)'s #463). The whole page then covers just that
-window: the totals, both charts, Top Talkers, Traffic by Protocol and the clients behind a
-protocol, Top Destinations and the names looked up. A bar at the top shows the window, and
+window: the totals, both charts, Top Talkers and the client opened from it, Traffic by Protocol
+and the clients behind a protocol, Top Destinations and the names looked up. A bar at the top shows the window, and
 **Back to** returns to the range you were on. Picking another range does the same.
 
 The charts redraw in finer steps for the window, down to a minute, so you can drag again to
@@ -145,7 +153,7 @@ its traffic.
 Each address is named by the organisation that owns it (Google, Telegram, Cloudflare...), with
 its country, AS number and reverse DNS name. Private, CGNAT and multicast addresses say so
 instead. The names come from the [iptoasn.com](https://iptoasn.com) list (public domain): a copy
-is built into each release, and a newer one is downloaded weekly unless **Settings → Dark Site
+is built into each release, and a newer one is downloaded weekly unless **Settings → Local-Only
 Mode** turns that off. An organisation is who owns the address, not always the service: a CDN
 such as Cloudflare or Akamai carries many sites. The name the client actually looked up comes from
 the sources under [Names for addresses](#names-for-addresses).
@@ -158,10 +166,10 @@ Destinations start from when the manager began recording them, for a new install
 the upgrade that added them, so for a while a 24-hour view holds only the hours since. The list
 then says when recording began, so the gap doesn't read as missing traffic.
 
-### Names looked up (AdGuard Home and Pi-hole)
+### Names looked up (AdGuard Home, Pi-hole and Technitium)
 
 NetFlow carries addresses, not names. Add the servers that answer a site's DNS under
-**Settings → DNS Query Log** (fleet admins; fleet operators see it read-only): AdGuard Home or Pi-hole (version 6 or later), with
+**Settings → DNS Logs** (fleet admins; fleet operators see it read-only): AdGuard Home, Pi-hole (version 6 or later) or Technitium DNS Server, with
 the site whose clients use it, its web address and login. Add every one of them: two resolvers
 sharing the load each see their own part of the lookups, and the counts add up. **Test** checks
 the address and login first. MikroTik Manager then reads each query log every minute and keeps
@@ -178,6 +186,13 @@ certificate check needs the password typed again, so a saved one is never sent t
 wasn't saved for. Pi-hole logs in with a password alone; with two-factor login on, use an app
 password from Pi-hole's settings. The servers' own logs aren't copied, only the counts.
 
+**Technitium DNS Server** (#636) keeps its query log in an app: install **Query Logs (Sqlite)**
+(or the MySQL, PostgreSQL or SQL Server one) from **Apps → App Store** first, and MikroTik Manager
+reads whichever is installed. The address is its web console, `http://<server>:5380`. For the
+login, create an API token (**Administration → Sessions → Create Token**) and give it as the
+password with no username, or give a username and its password; then each read logs in and out
+again. Technitium's LogExporter app, which sends the log elsewhere, isn't needed.
+
 **AdGuard Home as a Home Assistant add-on** answers on its own port only once one is set:
 **Settings → Add-ons → AdGuard Home → Configuration → Network → Web interface** (for example
 3001), then restart the add-on. With the add-on's **ssl** option on, that port serves HTTPS and
@@ -191,9 +206,9 @@ a Home Assistant user: a separate one for the manager, without admin rights, is 
 Destinations, [Firewall Logs](firewall-events.md) (with names on) and Sessions show the name
 behind an address, from the best source there is:
 
-1. **AdGuard Home's answers:** AdGuard logs the addresses each name answered with, so a
-   destination gets the domain the client asked for (`www.youtube.com` rather than just Google).
-   Pi-hole doesn't log answers.
+1. **AdGuard Home's and Technitium's answers:** they log the addresses each name answered with,
+   so a destination gets the domain the client asked for (`www.youtube.com` rather than just
+   Google). Pi-hole doesn't log answers.
 2. **Routers' DNS caches:** a router that answers DNS for its network (**IP > DNS > Allow Remote
    Requests**) holds the names it resolved and their addresses. MikroTik Manager reads the cache
    of those routers every fast poll and names each address by the name that was asked, following
@@ -204,7 +219,7 @@ behind an address, from the best source there is:
    rather than the site.
 
 A shared address (a CDN serving many sites) can carry several names; the most recent are shown.
-Names are kept for the days set for DNS lookups under **Settings → General → Data Retention**.
+Names are kept for the days set for DNS lookups under **Settings → Data Retention**.
 
 With a site selected, every view shows that site's traffic only, and accounts limited to
 particular sites see only theirs. **Flow Sources & Data Health** lists that site's exporting
@@ -219,7 +234,7 @@ Protocol classification is by port and protocol (MikroTik Manager has no deep pa
 what it is: anything on 443 reads as HTTPS whether or not it is a browser.
 
 Ports the built-in list doesn't know count as **Other TCP** or **Other UDP**. The port names
-added under **Settings → Firewall Logs** ([Port names](firewall-events.md#application-and-row-colours))
+added under **Settings → Firewall Logs** ([Port names](firewall-events.md#application-and-row-colors))
 name those too: add `udp 1198 OpenVPN` and a VPN on that port becomes a protocol of its own,
 in the chart, its clients and Where it goes, and its sessions read the right way round. A saved
 name never renames a port the built-in list already names (443 stays HTTPS), so the categories
@@ -231,14 +246,14 @@ its default (#331). That goes for the charts on device, client and port pages to
 
 ## Retention
 
-Four settings, under **Settings → General → Data Retention**:
+Four settings, under **Settings → Data Retention**:
 
 | Setting | Default | Covers |
 |---|---|---|
 | `netflow_retention_days` | 30 | Per-client time series (one-minute detail) |
 | `netflow_daily_retention_days` | 365 | Daily per-client rollups |
 | `retention_destinations_days` | 7 | Where traffic goes: per client, protocol and remote address, by hour |
-| `retention_dns_days` | 7 | Lookup counts and answers from AdGuard Home and Pi-hole, and names from routers' DNS caches |
+| `retention_dns_days` | 7 | Lookup counts and answers from AdGuard Home, Pi-hole and Technitium, and names from routers' DNS caches |
 
 Flow records are the bulky ones; the daily rollups are small and are what the longer ranges are
 drawn from. Raising the first is the expensive change.
@@ -253,7 +268,7 @@ opens the matching lines on the Events page.
 
 The lines are read from the log the manager already collects, under the topics
 `container,info,debug`, so nothing extra runs on the device. The card only appears once such
-lines exist. Parsed records are kept for **Proxy log retention** days (Settings → General,
+lines exist. Parsed records are kept for **Proxy log retention** days (Settings → Data Retention,
 30 by default). On the first start after updating, existing events are scanned once for proxy
 lines.
 

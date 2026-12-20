@@ -8,9 +8,9 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft, Wifi, Network, Router, Layers, Activity,
   Power, Save, Clock, ChevronRight, AlertCircle, Pencil, X, Gauge, Check, WifiOff, Box, Pin,
-  KeyRound,
+  KeyRound, Cloud, Shield,
 } from 'lucide-react';
-import { isVpnKey, vpnServiceLabel } from '../utils/vpnClient';
+import { isVpnKey, vpnServiceLabel, sessionClientKind } from '../utils/vpnClient';
 import { useCanWrite } from '../hooks/useCanWrite';
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend,
@@ -184,8 +184,8 @@ function NodeLabel({ text, to }: { text: string; to?: string }) {
 
 /** One box on the path: an icon, the name (linked when managed), and what's under it. */
 function PathNode({ icon: Icon, tone, name, to, lines }: {
-  icon: typeof Router; tone: 'client' | 'device' | 'up' | 'unmanaged' | 'offline';
-  name: string; to?: string; lines: { text: string; mono?: boolean; accent?: boolean }[];
+  icon: typeof Router; tone: 'client' | 'device' | 'up' | 'unmanaged' | 'offline' | 'internet';
+  name: string; to?: string; lines: { text: string; mono?: boolean; accent?: boolean; bad?: boolean }[];
 }) {
   const [box, ink] = (() => {
     switch (tone) {
@@ -193,6 +193,7 @@ function PathNode({ icon: Icon, tone, name, to, lines }: {
       case 'device': return ['bg-blue-100 dark:bg-blue-900/30', 'text-blue-600 dark:text-blue-400'];
       case 'up': return ['bg-purple-100 dark:bg-purple-900/30', 'text-purple-600 dark:text-purple-400'];
       case 'unmanaged': return ['bg-gray-100 dark:bg-slate-700', 'text-gray-500 dark:text-slate-400'];
+      case 'internet': return ['bg-sky-100 dark:bg-sky-900/30', 'text-sky-600 dark:text-sky-400'];
       default: return ['bg-gray-100 dark:bg-slate-700', 'text-gray-400'];
     }
   })();
@@ -204,7 +205,7 @@ function PathNode({ icon: Icon, tone, name, to, lines }: {
       <NodeLabel text={name} to={to} />
       {lines.map((l) => (
         <span key={l.text} className={clsx('text-[10px]', l.mono && 'font-mono',
-          l.accent ? 'text-blue-500 dark:text-blue-400 font-medium' : 'text-gray-400 dark:text-slate-500')}>{l.text}</span>
+          l.bad ? 'text-red-500 font-medium' : l.accent ? 'text-blue-500 dark:text-blue-400 font-medium' : 'text-gray-400 dark:text-slate-500')}>{l.text}</span>
       ))}
     </div>
   );
@@ -265,15 +266,32 @@ function ConnectionDiagram({ client }: { client: ClientDetail }) {
         {path.map((h, i) => (
           <Fragment key={`${h.device_id ?? h.name}-${i}`}>
             <PathArrow port={h.from_port}
-              title={h.how === 'stp' ? 'Spanning tree names this as the way up' : 'Chosen from neighbour discovery: no spanning-tree answer here'} />
-            <PathNode icon={!h.managed || h.other_site ? Box : deviceIcon(h.device_type ?? undefined)}
+              title={h.kind === 'internet' ? 'The gateway’s WAN'
+                : h.kind === 'gateway' ? 'Neighbour discovery shows the site’s SNMP gateway here'
+                  : h.how === 'stp' ? 'Spanning tree names this as the way up' : 'Chosen from neighbour discovery: no spanning-tree answer here'} />
+            {h.kind === 'internet' ? (
+              <PathNode icon={Cloud} tone="internet" name="Internet"
+                lines={(h.wan ?? []).flatMap((w) => [
+                  ...(w.isp?.org ? [{ text: w.isp.asn ? `${w.isp.org} (AS${w.isp.asn})` : w.isp.org, accent: true }] : []),
+                  ...(w.address ? [{ text: w.address, mono: true }] : []),
+                  ...(w.up === false ? [{ text: `${w.iface ?? 'WAN'} down`, bad: true }] : []),
+                ])} />
+            ) : h.kind === 'gateway' ? (
+              <PathNode icon={Shield} tone="up" name={h.name} to={h.ip ? `/snmp-devices/${encodeURIComponent(h.ip)}` : '/devices?type=GW'}
+                lines={[
+                  ...(h.port ? [{ text: h.port, mono: true }] : []),
+                  { text: 'SNMP gateway' },
+                  ...(h.ip ? [{ text: h.ip, mono: true }] : []),
+                  ...(h.ok === false ? [{ text: 'last read failed', bad: true }] : []),
+                ]} />
+            ) : <PathNode icon={!h.managed || h.other_site ? Box : deviceIcon(h.device_type ?? undefined)}
               tone={h.managed && !h.other_site ? 'up' : 'unmanaged'}
               name={h.name} to={h.device_id ? `/devices/${h.device_id}` : undefined}
               lines={[
                 ...(h.port ? [{ text: h.port, mono: true }] : []),
                 ...(h.other_site ? [{ text: 'in a site you can’t see' }] : !h.managed ? [{ text: 'not managed' }] : []),
                 ...(h.ip && !h.managed ? [{ text: h.ip, mono: true }] : []),
-              ]} />
+              ]} />}
           </Fragment>
         ))}
       </div>
@@ -549,7 +567,13 @@ function ClientDetailsCard({ client, canWrite }: { client: ClientDetail; canWrit
         <DetailRow label="IP Address">
           <span className="font-mono">{client.ip_address || '—'}</span>
           {client.ip_address && client.ip_source === 'snmp' && (
-            <span className="text-[11px] text-gray-400 dark:text-slate-500" title="Read from a gateway's ARP table over SNMP (Sites, Client IP sources)">from the gateway</span>
+            <span className="text-[11px] text-gray-400 dark:text-slate-500" title="Read from a gateway's ARP table over SNMP">from the gateway</span>
+          )}
+          {client.ip_address && client.ip_source === 'firewall' && (
+            <span className="text-[11px] text-gray-400 dark:text-slate-500" title="Read from the firewall's own API">from the firewall</span>
+          )}
+          {client.ip_address && client.ip_source === 'unifi' && (
+            <span className="text-[11px] text-gray-400 dark:text-slate-500" title="Reported by a UniFi console">from UniFi</span>
           )}
           {client.ip_address && client.client_type !== 'vpn' && <ClientLeaseStatus client={client} canWrite={canWrite} />}
           {/* Firewall address lists for this address (#145). */}
@@ -565,7 +589,7 @@ function ClientDetailsCard({ client, canWrite }: { client: ClientDetail; canWrit
 
         {client.client_type === 'vpn' ? (<>
           {/* A VPN user has no MAC: what the VPN server says about the session. */}
-          <DetailRow label="VPN user"><span className="font-mono">{client.vpn?.user ?? client.hostname ?? '—'}</span></DetailRow>
+          <DetailRow label={sessionClientKind(client.vpn?.service)}><span className="font-mono">{client.vpn?.user ?? client.hostname ?? '—'}</span></DetailRow>
           <DetailRow label="Protocol">{client.vpn ? vpnServiceLabel(client.vpn.service) : '—'}</DetailRow>
           <DetailRow label="Connected from"><span className="font-mono">{client.vpn?.remote || '—'}</span></DetailRow>
           {client.vpn?.since && (
@@ -627,7 +651,7 @@ function ClientDetailsCard({ client, canWrite }: { client: ClientDetail; canWrit
             client.client_type === 'wireless' ? 'text-purple-600 dark:text-purple-400'
               : client.client_type === 'vpn' ? 'text-teal-600 dark:text-teal-400' : 'text-blue-600 dark:text-blue-400'
           )}>
-            {client.client_type === 'vpn' ? 'VPN' : client.client_type || '—'}
+            {client.client_type === 'vpn' ? (client.vpn?.service === 'pppoe' ? 'PPPoE' : 'VPN') : client.client_type || '—'}
           </span>
         </DetailRow>
 
@@ -672,6 +696,18 @@ function ClientDetailsCard({ client, canWrite }: { client: ClientDetail; canWrit
         <DetailRow label="Interface">
           <span className="font-mono">{client.interface_name || '—'}</span>
         </DetailRow>
+
+        {/* Where a UniFi console sees it (1.2): the access point or switch it's really on. */}
+        {client.unifi?.device_name && (
+          <DetailRow label="UniFi">
+            {client.unifi.device_id != null ? (
+              <Link to={`/unifi-devices/${client.unifi.device_id}`} className="text-blue-600 dark:text-blue-400 hover:underline break-words">
+                {client.unifi.device_name}
+              </Link>
+            ) : client.unifi.device_name}
+            <span className="ml-1.5 text-[11px] text-gray-400 dark:text-slate-500">{client.unifi.wired ? 'wired' : 'Wi-Fi'}, by its console</span>
+          </DetailRow>
+        )}
 
         {client.ssid && (
           <DetailRow label="SSID">{client.ssid}</DetailRow>
@@ -789,7 +825,7 @@ function TrafficCard({ mac }: { mac: string }) {
     { value: '7d', label: '7d' },
   ] as const;
 
-  // Volume per point, or bits per second (Settings → Appearance).
+  // Volume per point, or bits per second (Settings → Preferences → Appearance).
   const tf = trafficFormat(useThemeStore((s) => s.trafficUnits), String);
   const chartData = points.map(p => ({
     time: p.time,
@@ -901,7 +937,7 @@ function AppTrafficCard({ mac }: { mac: string }) {
   const [hadData, setHadData] = useState(false);
   if (!hadData && (series.length > 0 || apps.length > 0)) setHadData(true);
   const [showDestinations, setShowDestinations] = useState<'where' | 'names' | null>(null);
-  // Volume per point, or bits per second (Settings → Appearance).
+  // Volume per point, or bits per second (Settings → Preferences → Appearance).
   const tf = trafficFormat(useThemeStore((s) => s.trafficUnits), String);
   if (!isLoading && series.length === 0 && apps.length === 0 && !hadData) return null;
 
@@ -1125,7 +1161,7 @@ function SignalCard({ mac }: { mac: string }) {
               />
               {/* Quality threshold reference lines (offset to bar scale), named
                   in the margin to the right: drawn over bars of their own
-                  colour, the names couldn't be read (Discussion #85). */}
+                  color, the names couldn't be read (Discussion #85). */}
               <ReferenceLine y={refExcellent} stroke="#22c55e" strokeDasharray="3 3" strokeOpacity={0.6}
                 label={{ value: 'Excellent', position: 'right', fontSize: 10 }} />
               <ReferenceLine y={refGood} stroke="#84cc16" strokeDasharray="3 3" strokeOpacity={0.6}
@@ -1226,7 +1262,7 @@ export default function ClientDetailPage() {
         <div>
           <h1 className="text-xl font-bold text-gray-900 dark:text-white">{displayName}</h1>
           {client.client_type === 'vpn'
-            ? <p className="text-sm text-gray-500 dark:text-slate-400">VPN user{client.vpn ? ` · ${vpnServiceLabel(client.vpn.service)}` : ''}</p>
+            ? <p className="text-sm text-gray-500 dark:text-slate-400">{sessionClientKind(client.vpn?.service)}{client.vpn && client.vpn.service !== 'pppoe' ? ` · ${vpnServiceLabel(client.vpn.service)}` : ''}</p>
             : <p className="text-sm text-gray-500 dark:text-slate-400 font-mono">{client.mac_address}</p>}
         </div>
         <span className={clsx(

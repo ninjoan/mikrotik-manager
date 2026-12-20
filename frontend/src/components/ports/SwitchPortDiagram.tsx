@@ -1,13 +1,20 @@
+import { usePrinting, PRINT_PAGE_PX } from '../../hooks/usePrinting';
 import { useDateTimeFormat } from '../../hooks/useDateTimeFormat';
-import { vlanRoleData, vlanRoleFormFrom, inheritedVlanRole, vlanRoleChanged, type VlanRoleForm, type PortVlanData } from '../../utils/portVlanForm';
+import { vlanRoleData, vlanRoleFormFrom, inheritedVlanRole, vlanRoleChanged, vlanRoleError, type VlanRoleForm, type PortVlanData } from '../../utils/portVlanForm';
+import { portVlanSummary } from '../../utils/portVlanSummary';
 import { bondMembers, bondColors, BOND_COLORS } from '../../utils/bondColors';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useRememberedRange } from '../../hooks/useRememberedRange';
 import ReviewChangesButton from '../common/ReviewChangesButton';
 import { Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { RefreshCw, X, Check, AlertCircle, Activity, Link2, Trash2, Network, Users, Wifi, ShieldCheck, AlertTriangle, LayoutGrid, ExternalLink, Zap } from 'lucide-react';
-import { devicesApi, metricsApi, type PortErrorSummary, type OpticStatus } from '../../services/api';
+import { RefreshCw, X, Check, AlertCircle, Activity, Link2, Trash2, Network, Users, Wifi, ShieldCheck, AlertTriangle, LayoutGrid, ExternalLink, Zap, CalendarClock, Tag } from 'lucide-react';
+import { defaultRevertAt, revertAtError, revertAtIso } from '../../utils/timedChange';
+import { devicesApi, metricsApi, portTagsApi, vlanColorsApi, bridgeColorsApi, type PortErrorSummary, type OpticStatus } from '../../services/api';
+import { PortColorContext, PortColorStrip, PORT_COLOR_MODES, DOT1X_COLOR, type StripTag, type PortColorMode } from './portColorStrip';
+import { portVlans, portHorizon, vlanColorMap, type PortVlans } from '../../utils/portVlanColors';
+import { VlanColorSwatch, BridgeColorSwatch } from './LegendColorSwatch';
+import PortTagsModal from './PortTagsModal';
 import { chartTooltip } from '../common/chartTooltip';
 import FloatingWindow from '../common/FloatingWindow';
 import { useCanWrite } from '../../hooks/useCanWrite';
@@ -17,7 +24,7 @@ import { classifyPort, portBasis, portSortKey } from '../../utils/portClass';
 import { parseVlanList, toggleVlan, formatVlanList } from '../../utils/vlanList';
 import { changeErrorText } from '../../utils/changeError';
 import {
-  staggerBlocks, chunkRows, resolveColumns, TILE_PX, PORTS_TILE_PX,
+  staggerBlocks, chunkRows, resolveColumns, plateColumns, plateScale, TILE_PX, PORTS_TILE_PX,
   DENSITY_OPTIONS, parseDensity, densityLabel, type Density, type StaggerBlock,
 } from '../../utils/faceplateLayout';
 import { lookupModelLayout, resolveEvenOnTop, arrangeSfp, stackCages, cageTiles } from '../../utils/faceplateModels';
@@ -44,6 +51,13 @@ interface Props {
   deviceModel?: string | null;
   autoOpenBridge?: string;
   onBridgeOpened?: () => void;
+  /**
+   * One of several faceplates stacked on a page (#631): just the faceplate,
+   * headed by the device's name, without the port table; the page picks the
+   * port colors for all of them.
+   */
+  stacked?: boolean;
+  colorOverride?: PortColorMode;
 }
 
 interface PortEditForm {
@@ -103,18 +117,20 @@ function portErrorLine(e: PortErrorSummary): string {
 interface TileBond { name: string; color: string; member: boolean }
 
 function PortTile({
-  port, selected, hovered, bond, watts, errors, optic, wholeCage,
+  port, selected, hovered, bond, watts, poe, errors, optic, wholeCage, label,
   onClick, onMouseEnter, onMouseLeave, onDoubleClick,
 }: {
-  port: SwitchPort; selected: boolean; hovered: boolean; bond?: TileBond; watts?: number;
+  port: SwitchPort; selected: boolean; hovered: boolean; bond?: TileBond; watts?: number; poe?: boolean;
   errors?: PortErrorSummary; optic?: OpticStatus;
   /** A QSFP cage shown as one port: drawn as the whole cage, not a lane. */
   wholeCage?: boolean;
+  /** Shown under the port in place of its own label: "Q1" for a whole cage. */
+  label?: string;
   onClick: (e: React.MouseEvent) => void;
   onMouseEnter: () => void; onMouseLeave: () => void; onDoubleClick: () => void;
 }) {
   const state = portState(port);
-  // Errors outrank the up/down colours: a port can be up and failing (#249).
+  // Errors outrank the up/down colors: a port can be up and failing (#249).
   // Optics losing light count the same way (red past the threshold, yellow halfway).
   const errTone = errors?.state === 'alert' || optic?.state === 'alert' ? 'var(--bad)'
     : errors?.state === 'errors' || optic?.state === 'watch' ? 'var(--warn)' : null;
@@ -125,8 +141,8 @@ function PortTile({
   const textColor = selected ? '#ffffff' : state === 'up' ? 'var(--good)' : state === 'down' ? 'var(--bad)' : 'var(--ink-4)';
   const ledBg = selected ? '#ffffff' : state === 'up' ? 'var(--good)' : 'transparent';
   const portStyle = useThemeStore((s) => s.portStyle);
-  const title = `${port.name}${port.comment || port.bridgeInfo?.config_json?.comment ? ` — ${port.comment || port.bridgeInfo?.config_json?.comment}` : ''}${port.link_rate || port.speed ? ` · ${port.link_rate || port.speed}` : ''}${watts && watts > 0 ? ` · ${watts.toFixed(1)}W PoE` : ''}${problems ? ` · ${problems}` : ''}${bond?.member ? ` · in bond ${bond.name}` : ''}`;
-  // A bond's ports sit in a box shaded in the bond's colour, so they read as one link.
+  const title = `${port.name}${port.comment || port.bridgeInfo?.config_json?.comment ? ` — ${port.comment || port.bridgeInfo?.config_json?.comment}` : ''}${port.link_rate || port.speed ? ` · ${port.link_rate || port.speed}` : ''}${watts && watts > 0 ? ` · ${watts.toFixed(1)}W PoE` : poe ? ' · PoE, not powering anything' : ''}${problems ? ` · ${problems}` : ''}${bond?.member ? ` · in bond ${bond.name}` : ''}`;
+  // A bond's ports sit in a box shaded in the bond's color, so they read as one link.
   const bondShade = bond && !selected ? `color-mix(in srgb, ${bond.color} 18%, transparent)` : undefined;
   if (portStyle === 'ports') {
     // Drawn ports (#412): the jack or cage, with its label under it. Selection
@@ -137,22 +153,24 @@ function PortTile({
         onClick={onClick} onMouseEnter={onMouseEnter} onMouseLeave={onMouseLeave} onDoubleClick={onDoubleClick}
         title={title}
         style={{
-          minWidth: Math.round(GLYPH_WIDTH[kind] * GLYPH_SCALE) + 6, padding: '3px 3px 4px', borderRadius: 6, flexShrink: 0, cursor: 'pointer',
-          display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3,
+          minWidth: Math.round(GLYPH_WIDTH[kind] * GLYPH_SCALE) + 2, padding: '1px 1px 2px', borderRadius: 6, flexShrink: 0, cursor: 'pointer',
+          display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2,
           background: selected ? 'color-mix(in srgb, var(--accent) 22%, transparent)' : bondShade,
           boxShadow: selected ? '0 0 0 1.5px var(--accent)' : bond ? `0 0 0 1.5px ${bond.color}` : undefined,
           opacity: hovered ? 0.8 : 1, transition: 'opacity 0.1s',
         }}
       >
-        <PortGlyph kind={kind} state={state} tone={errTone} watts={watts} />
+        <PortGlyph kind={kind} state={state} tone={errTone} watts={watts} poe={poe} />
+        <PortColorStrip port={port.name} width={Math.round(GLYPH_WIDTH[kind] * GLYPH_SCALE) - 8} />
         <span style={{
           fontFamily: 'Geist Mono, monospace', fontSize: 11, fontWeight: 600, lineHeight: 1,
           color: selected || state === 'up' ? 'var(--ink)' : 'var(--ink-4)',
-        }}>{classifyPort(port).label}</span>
+        }}>{label ?? classifyPort(port).label}</span>
       </div>
     );
   }
   return (
+    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3, flexShrink: 0 }}>
     <div
       onClick={onClick}
       onMouseEnter={onMouseEnter}
@@ -180,7 +198,7 @@ function PortTile({
           color: selected ? '#ffffff' : errTone,
         }}>!</div>
       )}
-      <span>{classifyPort(port).label}</span>
+      <span>{label ?? classifyPort(port).label}</span>
       {watts && watts > 0 ? (
         <span style={{
           position: 'absolute', bottom: 2, left: 0, right: 0, textAlign: 'center',
@@ -190,6 +208,8 @@ function PortTile({
           {watts.toFixed(0)}W
         </span>
       ) : null}
+    </div>
+    <PortColorStrip port={port.name} width={42} />
     </div>
   );
 }
@@ -253,6 +273,101 @@ function BondVlanSection({ bridge, form, setForm, vlans, creating = false }: {
   );
 }
 
+/**
+ * A VLAN ID: one the switch has, or any other typed in (#579). With MVRP a
+ * VLAN only exists on a switch once some port uses it, so the list can't be
+ * the only choice. A VLAN that isn't there yet is added to the bridge on save.
+ */
+function VlanIdPicker({ value, onChange, vlans, disabled, withDefault = false, label }: {
+  value: number;
+  onChange: (id: number) => void;
+  vlans: Vlan[];
+  disabled?: boolean;
+  /** List 1 as "1 (default)" even when the switch has no row for it. */
+  withDefault?: boolean;
+  label: string;
+}) {
+  const known = vlans.filter((v) => !withDefault || v.vlan_id !== 1);
+  const listed = (withDefault && value === 1) || known.some((v) => v.vlan_id === value);
+  const [other, setOther] = useState(!listed);
+  const bad = other && !(Number.isInteger(value) && value >= 1 && value <= 4094);
+  return (
+    <>
+      <select
+        className="input"
+        aria-label={label}
+        disabled={disabled}
+        value={other ? 'other' : String(value)}
+        onChange={(e) => {
+          if (e.target.value === 'other') { setOther(true); return; }
+          setOther(false);
+          onChange(parseInt(e.target.value));
+        }}
+      >
+        {withDefault && <option value="1">1 (default)</option>}
+        {known.map((v) => (
+          <option key={v.vlan_id} value={String(v.vlan_id)}>
+            {v.vlan_id} — {v.name || `VLAN ${v.vlan_id}`}
+          </option>
+        ))}
+        <option value="other">Other VLAN ID…</option>
+      </select>
+      {other && (
+        <>
+          <input
+            className={clsx('input font-mono mt-2', bad && 'border-red-400')}
+            type="number"
+            min={1}
+            max={4094}
+            disabled={disabled}
+            aria-label={`${label}, VLAN ID`}
+            placeholder="1-4094"
+            value={Number.isNaN(value) ? '' : value}
+            onChange={(e) => onChange(e.target.value === '' ? NaN : Number(e.target.value))}
+          />
+          <p className={clsx('text-xs mt-1', bad ? 'text-red-600 dark:text-red-400' : 'text-gray-400')}>
+            {bad
+              ? 'Enter a VLAN ID from 1 to 4094.'
+              : known.some((v) => v.vlan_id === value) || value === 1
+                ? 'This VLAN is on the switch.'
+                : 'Not on this switch yet: it is added to the bridge when saved.'}
+          </p>
+        </>
+      )}
+    </>
+  );
+}
+
+/** A port change the switch puts back by itself at a set time (#580). */
+function ChangeBackFields({ value, set, error }: {
+  value: { on: boolean; at: string };
+  set: (v: { on: boolean; at: string }) => void;
+  error: string | null;
+}) {
+  return (
+    <div className="mt-3 rounded-lg border border-gray-200 dark:border-slate-700 p-3">
+      <label className="flex items-center gap-2 text-sm cursor-pointer">
+        <input type="checkbox" className="w-3.5 h-3.5" checked={value.on} onChange={(e) => set({ ...value, on: e.target.checked })} />
+        <CalendarClock className="w-4 h-4 text-gray-400" /> Change back at a set time
+      </label>
+      {value.on && (
+        <div className="mt-2">
+          <input
+            type="datetime-local"
+            className={clsx('input', error && 'border-red-400')}
+            aria-label="Change back at"
+            value={value.at}
+            onChange={(e) => set({ ...value, at: e.target.value })}
+          />
+          <p className={clsx('text-xs mt-1', error ? 'text-red-600 dark:text-red-400' : 'text-gray-400')}>
+            {error ?? 'The switch puts this port\'s VLAN settings back by itself at that time (your browser\'s time), from a one-time scheduler entry, so it happens even if this manager is down. See Timed Changes.'}
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** A bridge port's VLAN role: access, trunk or left alone. Shared by ports and bonds. */
 function VlanRoleFields({ form, set, vlans, what = 'port' }: {
   form: VlanRoleForm;
@@ -262,11 +377,6 @@ function VlanRoleFields({ form, set, vlans, what = 'port' }: {
 }) {
   return (
     <>
-    {vlans.length === 0 ? (
-      <p className="text-sm text-gray-400 dark:text-slate-500">
-        No VLANs configured on this device. Create VLANs in the VLANs tab first.
-      </p>
-    ) : (
       <div className="space-y-3">
         <div>
           <label className="label">Mode</label>
@@ -289,19 +399,12 @@ function VlanRoleFields({ form, set, vlans, what = 'port' }: {
         {form.vlan_mode === 'access' && (
           <div>
             <label className="label">Access VLAN (PVID)</label>
-            <select
-              className="input"
+            <VlanIdPicker
+              label="Access VLAN"
               value={form.pvid}
-              onChange={(e) =>
-                set((f) => ({ ...f, pvid: parseInt(e.target.value) }))
-              }
-            >
-              {vlans.map((v) => (
-                <option key={v.vlan_id} value={v.vlan_id}>
-                  {v.vlan_id} — {v.name || `VLAN ${v.vlan_id}`}
-                </option>
-              ))}
-            </select>
+              vlans={vlans}
+              onChange={(pvid) => set((f) => ({ ...f, pvid }))}
+            />
             <p className="text-xs text-gray-400 mt-1">
               {what === 'bond' ? 'The bond' : 'The port'} will be an untagged member of this VLAN
             </p>
@@ -312,25 +415,18 @@ function VlanRoleFields({ form, set, vlans, what = 'port' }: {
           <>
             <div>
               <label className="label">Native VLAN (PVID — untagged)</label>
-              <select
-                className="input"
+              <VlanIdPicker
+                label="Native VLAN"
+                withDefault
                 disabled={form.tagged_only}
                 value={form.pvid}
-                onChange={(e) =>
-                  set((f) => ({ ...f, pvid: parseInt(e.target.value) }))
-                }
-              >
-                <option value={1}>1 (default)</option>
-                {vlans.filter((v) => v.vlan_id !== 1).map((v) => (
-                  <option key={v.vlan_id} value={v.vlan_id}>
-                    {v.vlan_id} — {v.name || `VLAN ${v.vlan_id}`}
-                  </option>
-                ))}
-              </select>
+                vlans={vlans}
+                onChange={(pvid) => set((f) => ({ ...f, pvid }))}
+              />
               <p className="text-xs text-gray-400 mt-1">
                 {form.tagged_only
-                  ? 'Untagged devices on this {what} are dropped. Untick "Tagged only" to put them in the native VLAN.'
-                  : "Untagged devices on this {what} (anything that doesn't use VLANs) join this VLAN."}
+                  ? `Untagged devices on this ${what} are dropped. Untick "Tagged only" to put them in the native VLAN.`
+                  : `Untagged devices on this ${what} (anything that doesn't use VLANs) join this VLAN.`}
               </p>
               <label className="flex items-center gap-2 mt-2 text-sm cursor-pointer">
                 <input
@@ -396,7 +492,6 @@ function VlanRoleFields({ form, set, vlans, what = 'port' }: {
           </>
         )}
       </div>
-    )}
     </>
   );
 }
@@ -798,9 +893,9 @@ function OpticSection({ deviceId, portName, optic, dropDb, chartHeight = 110 }: 
   );
 }
 
-function PortInfoCard({ deviceId, portName, errors, errorsPerMin = 10, flapsPerHour = 3, optic, dropDb = 3 }: {
-  deviceId: number; portName: string; errors?: PortErrorSummary; errorsPerMin?: number; flapsPerHour?: number;
-  optic?: OpticStatus; dropDb?: number;
+function PortInfoCard({ deviceId, portName, port, errors, errorsPerMin = 10, flapsPerHour = 3, optic, dropDb = 3, vlan }: {
+  deviceId: number; portName: string; port?: SwitchPort; errors?: PortErrorSummary; errorsPerMin?: number; flapsPerHour?: number;
+  optic?: OpticStatus; dropDb?: number; vlan?: ReturnType<typeof portVlanSummary>;
 }) {
   // The module's details and light levels open in a window of their own, so
   // this card stays the height of the graphs beside it.
@@ -819,14 +914,19 @@ function PortInfoCard({ deviceId, portName, errors, errorsPerMin = 10, flapsPerH
     );
   }
 
-  const d = monitor as PortMonitorData | undefined;
-  if (!d || Object.keys(d).length === 0) {
-    return (
-      <div className="card p-5 flex items-center justify-center h-full min-h-[200px]">
-        <p className="text-sm text-gray-400 dark:text-slate-500 text-center">No physical info available</p>
-      </div>
-    );
-  }
+  // A bond or a port without monitor data still shows its name and VLANs.
+  const d = (monitor as PortMonitorData | undefined) ?? ({} as PortMonitorData);
+  const noPhysical = Object.keys(d).length === 0;
+
+  // The port's own comment, or else the bridge port's, as in the port table.
+  const bridgeComment = port?.bridgeInfo?.config_json?.comment;
+  const identity = [
+    { label: 'Name', value: portName },
+    ...(port?.default_name && port.default_name !== portName ? [{ label: 'Default name', value: port.default_name, title: 'Factory name' }] : []),
+    ...(port?.comment
+      ? [{ label: 'Comment', value: port.comment }]
+      : bridgeComment ? [{ label: 'Comment', value: bridgeComment, title: 'Comment on the bridge port (Bridge → Ports)' }] : []),
+  ];
 
   // Diagnostics under either name: `sfp-rx-power` (MikroTik's manual) or plain
   // `rx-power` (a CRS520's QSFP28 optic on 7.24.5, #249).
@@ -850,6 +950,12 @@ function PortInfoCard({ deviceId, portName, errors, errorsPerMin = 10, flapsPerH
       <div className="text-[13px] font-semibold mb-3" style={{ color: 'var(--ink)' }}>Port Info</div>
 
       <div>
+        {identity.map((r) => (
+          <div key={r.label} title={r.title} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '6px 0', borderBottom: '1px solid var(--line-soft)' }}>
+            <span style={{ color: 'var(--ink-3)', fontSize: 12, flexShrink: 0 }}>{r.label}</span>
+            <span className={r.label === 'Comment' ? undefined : 'mono'} style={{ color: 'var(--ink-2)', fontSize: 12, textAlign: 'right', overflowWrap: 'anywhere' }}>{r.value}</span>
+          </div>
+        ))}
         {infoRow('Status', d['status'])}
         {infoRow('Rate', d['rate'])}
         {infoRow('Full Duplex', d['full-duplex'])}
@@ -858,6 +964,24 @@ function PortInfoCard({ deviceId, portName, errors, errorsPerMin = 10, flapsPerH
         {infoRow('RX Flow Ctrl', d['rx-flow-control'])}
         {infoRow('FEC Mode', d['fec-mode'])}
       </div>
+      {noPhysical && !vlan && <p className="text-[11px] mt-2" style={{ color: 'var(--ink-3)' }}>No physical info available</p>}
+
+      {vlan && (
+        <>
+          <div style={{ marginTop: 12, marginBottom: 8, paddingTop: 8, borderTop: '1px solid var(--line)' }}>
+            <span className="mono text-[10px] uppercase tracking-widest" style={{ color: 'var(--accent)' }}>VLANs</span>
+          </div>
+          <div>
+            {vlan.rows.map((r) => (
+              <div key={r.label} title={r.title} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '6px 0', borderBottom: '1px solid var(--line-soft)' }}>
+                <span style={{ color: 'var(--ink-3)', fontSize: 12, flexShrink: 0 }}>{r.label}</span>
+                <span className="mono" style={{ color: 'var(--ink-2)', fontSize: 12, textAlign: 'right', overflowWrap: 'anywhere' }}>{r.value}</span>
+              </div>
+            ))}
+          </div>
+          {vlan.note && <p className="text-[11px] mt-2" style={{ color: 'var(--ink-3)' }}>{vlan.note}</p>}
+        </>
+      )}
 
       {errors && (errors.state || errors.hour.link_downs > 0) && (
         <>
@@ -1080,9 +1204,9 @@ function PortClientsCard({ deviceId, portName }: { deviceId: number; portName: s
   );
 }
 
-/** The faceplate card's and rack unit's side padding (26px each side) and borders. */
-const FACEPLATE_CHROME_PX = 2 * 26 + 2 * 26 + 4;
-export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, autoOpenBridge, onBridgeOpened }: Props) {
+/** The faceplate card's side padding (26px each side) and the borders; the rack unit's own padding comes off separately. */
+const FACEPLATE_CHROME_PX = 2 * 26 + 4;
+export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, autoOpenBridge, onBridgeOpened, stacked = false, colorOverride }: Props) {
   const portStyle = useThemeStore((s) => s.portStyle);
   const { formatTime } = useDateTimeFormat();
   const queryClient = useQueryClient();
@@ -1142,6 +1266,8 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
   });
   const [saveError, setSaveError] = useState('');
   const [saveNotice, setSaveNotice] = useState('');
+  // A timed change (#580): change the port's VLAN settings back at a set time.
+  const [changeBack, setChangeBack] = useState<{ on: boolean; at: string }>({ on: false, at: '' });
   const [bondError, setBondError] = useState('');
   const [createTrunkForm, setCreateTrunkForm] = useState<CreateTrunkForm>({
     name: '',
@@ -1174,6 +1300,60 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
     queryFn: () => devicesApi.getPorts(deviceId).then((r) => r.data),
     refetchInterval: 30_000,
   });
+
+  // Port tags (#590): this device's, the fleet's list, and what Port colors colors ports by.
+  const { data: portTagData } = useQuery({
+    queryKey: ['port-tags', deviceId],
+    queryFn: () => devicesApi.getPortTags(deviceId).then((r) => r.data),
+  });
+  const { data: tagCatalogue } = useQuery({
+    queryKey: ['port-tags'],
+    queryFn: () => portTagsApi.list().then((r) => r.data),
+  });
+  // Colors picked for VLAN IDs (#590), the same on every device.
+  const { data: vlanColorData } = useQuery({
+    queryKey: ['vlan-colors'],
+    queryFn: () => vlanColorsApi.list().then((r) => r.data),
+  });
+  const vlanColors = useMemo(() => vlanColorMap(vlanColorData?.colors), [vlanColorData]);
+  // Colors picked for bridge names (#642), the same on every device.
+  const { data: bridgeColorData } = useQuery({
+    queryKey: ['bridge-colors'],
+    queryFn: () => bridgeColorsApi.list().then((r) => r.data),
+  });
+  const bridgeColors = useMemo(() => new Map(Object.entries(bridgeColorData?.colors ?? {})), [bridgeColorData]);
+  const [tagPorts, setTagPorts] = useState<string[] | null>(null);
+  const colorMut = useMutation({
+    mutationFn: (mode: PortColorMode) => devicesApi.setPortColors(deviceId, mode),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['port-tags', deviceId] }),
+  });
+  const colorMode: PortColorMode = colorOverride ?? portTagData?.mode ?? 'off';
+  // The ports 802.1X runs on, read from the device only while ports are colored by it (#631).
+  const { data: dot1x } = useQuery({
+    queryKey: ['dot1x', deviceId],
+    queryFn: () => devicesApi.getDot1x(deviceId).then((r) => r.data),
+    enabled: colorMode === 'dot1x',
+    staleTime: 60_000,
+    retry: false,
+  });
+  const dot1xPorts = useMemo(() => (dot1x
+    ? new Set(dot1x.servers.filter((sv) => sv['disabled'] !== 'true' && sv['interface']).map((sv) => sv['interface']))
+    : undefined), [dot1x]);
+  const tagsByPort = useMemo(() => {
+    const byId = new Map((tagCatalogue?.tags ?? []).map((t) => [t.id, t]));
+    const byPort: Record<string, StripTag[]> = {};
+    for (const [port, ids] of Object.entries(portTagData?.ports ?? {})) {
+      byPort[port] = ids.map((id) => byId.get(id)).filter((t): t is NonNullable<typeof t> => !!t).map((t) => ({ name: t.name, color: t.color }));
+    }
+    return byPort;
+  }, [portTagData, tagCatalogue]);
+  // The tags on this device's ports, for the legend.
+  const deviceTags = useMemo(() => {
+    const ids = new Set(Object.values(portTagData?.ports ?? {}).flat());
+    return (tagCatalogue?.tags ?? []).filter((t) => ids.has(t.id)).map((t) => ({
+      ...t, here: Object.values(portTagData?.ports ?? {}).filter((l) => l.includes(t.id)).length,
+    }));
+  }, [portTagData, tagCatalogue]);
 
   const { data: poeMetrics } = useQuery({
     queryKey: ['device-poe', deviceId],
@@ -1252,7 +1432,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
 
   const updateVlanMutation = useMutation({
     meta: { inlineError: true },
-    mutationFn: ({ name, data, confirm }: { name: string; data: { pvid?: number; tagged_vlans?: number[]; untagged_vlans?: number[]; mode?: 'access' | 'trunk'; replace_tagged?: boolean; tagged_only?: boolean }; confirm?: boolean }) =>
+    mutationFn: ({ name, data, confirm }: { name: string; data: PortVlanData; confirm?: boolean }) =>
       devicesApi.configurePortVlan(deviceId, name, confirm ? { ...data, confirm_lockout: true } : data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['ports', deviceId] });
@@ -1481,11 +1661,33 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
   const bridgePorts   = sortedPorts.filter((p) => isBridge(p));
   const bondPorts     = sortedPorts.filter((p) => isBond(p));
 
-  // Each member port → its bond, and each bond's colour.
+  // Each member port → its bond, and each bond's color.
   const bondMemberMap = bondMembers(bondPorts);
+  // Port colors by VLAN (#590): what each port carries, a bond's members taking the bond's.
+  const vlanFilteringOf = (bridge: string): boolean | null => {
+    const f = ports.find((b) => isBridge(b) && b.name === bridge)?.config_json?.['vlan-filtering'];
+    return f == null ? null : f === 'true' || f === 'yes';
+  };
+  const vlansByPort: Record<string, PortVlans | null> = {};
+  for (const p of ports) {
+    const owner = bondMemberMap.has(p.name) ? ports.find((b) => b.name === bondMemberMap.get(p.name)) : p;
+    const info = owner?.bridgeInfo;
+    vlansByPort[p.name] = info?.bridge ? portVlans(info, vlanFilteringOf(info.bridge)) : null;
+  }
+  const vlanNames = new Map(vlans.filter((v) => v.name && !/^vlan[\s_-]*\d+$/i.test(v.name.trim())).map((v) => [v.vlan_id, v.name as string]));
+  // The VLANs on this device's ports, for the legend.
+  const deviceVlans = [...new Set(Object.values(vlansByPort).flatMap((v) => (v ? [...(v.native != null ? [v.native] : []), ...v.tagged] : [])))].sort((a, b) => a - b);
+  // Port colors by bridge (#631): a bond's members are in the bond's.
+  const bridgesByPort: Record<string, string | null> = {};
+  for (const p of ports) {
+    const owner = bondMemberMap.has(p.name) ? ports.find((b) => b.name === bondMemberMap.get(p.name)) : p;
+    bridgesByPort[p.name] = owner?.bridgeInfo?.bridge || null;
+  }
+  const deviceBridges = [...new Set(Object.values(bridgesByPort).filter((b): b is string => !!b))].sort();
+  const portColorCtx = { mode: colorMode, tagsByPort, vlansByPort, vlanNames, vlanColors, bridgesByPort, bridgeColors, dot1xPorts };
   const bondColorMap = bondColors(bondPorts);
   const bondColor = (bond: string): string => bondColorMap.get(bond) ?? BOND_COLORS[0];
-  // The port list's bond tag, in the bond's colour, readable in both themes.
+  // The port list's bond tag, in the bond's color, readable in both themes.
   const bondChip = (bond: string): React.CSSProperties => ({
     background: `color-mix(in srgb, ${bondColor(bond)} 16%, transparent)`,
     color: `color-mix(in srgb, ${bondColor(bond)} 70%, var(--ink))`,
@@ -1543,6 +1745,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
     }
     setSaveError('');
     setSaveNotice('');
+    setChangeBack({ on: false, at: defaultRevertAt() });
     setEditingPort(port);
     setEditForm({
       disabled: port.disabled,
@@ -1585,6 +1788,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
 
     // A bond member has no VLAN role of its own: that's the bond's.
     const vlanData: PortVlanData | null = editingMemberOf ? null : vlanRoleData(editForm);
+    if (vlanData && changeBackShown && changeBack.on) vlanData.revert_at = revertAtIso(changeBack.at);
     return { ifaceUpdates, vlanData };
   };
 
@@ -1606,6 +1810,11 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
 
     if (vlanData) {
       const res = await updateVlanMutation.mutateAsync({ name: editingPort.name, data: vlanData });
+      const timed = res?.data as { timed_change?: unknown; timed_change_note?: string | null; timed_change_error?: string } | undefined;
+      if (vlanData.revert_at) void queryClient.invalidateQueries({ queryKey: ['timed-changes'] });
+      // Applied, but the change back wasn't scheduled, or has a caveat: keep the editor open so it's seen.
+      if (timed?.timed_change_error) { setSaveNotice(timed.timed_change_error); return; }
+      if (timed?.timed_change_note) { setSaveNotice(`Saved. ${timed.timed_change_note}`); return; }
       const notRemoved = (res?.data as { not_removed?: number[] } | undefined)?.not_removed ?? [];
       if (notRemoved.length) {
         // Saved, but not entirely as asked. Keep the editor open so this is seen.
@@ -1625,6 +1834,11 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
   const isPending = updateInterfaceMutation.isPending || updateVlanMutation.isPending;
   // The bond the port being configured belongs to, if any.
   const editingMemberOf = editingPort ? bondMemberMap.get(editingPort.name) ?? null : null;
+  // Only a VLAN change on a bridge port can be timed.
+  const changeBackShown = !!editingPort && !editingMemberOf && editForm.vlan_mode !== 'none' && !!editingPort.bridgeInfo?.bridge;
+  // A bond member's VLAN role is the bond's, so its form isn't checked.
+  const portVlanError = (editingPort && !editingMemberOf ? vlanRoleError(editForm) : null)
+    ?? (changeBackShown && changeBack.on ? revertAtError(changeBack.at) : null);
 
   /** The bond settings a save or create sends. */
   const bondSettings = (f: CreateTrunkForm | BondEditForm) => {
@@ -1725,11 +1939,43 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
     return () => ro.disconnect();
   }, [rackEl]);
 
-  const columns = resolveColumns(density, rackWidth, portStyle === 'ports' ? PORTS_TILE_PX : TILE_PX);
-  // Odd ports on the top row, or even (2 4 6 8 over 1 3 5 7) for models wired
-  // that way (#277). Remembered per model in this browser: every unit of a
-  // model is the same.
   const modelLayout = lookupModelLayout(deviceModel);
+  // A management port (ether49 on a CRS354) gets a group of its own, so the
+  // ethernet rows stay as on the unit (#582).
+  const mgmtNames = new Set(modelLayout?.mgmtEther ?? []);
+  const isMgmt = (p: SwitchPort) => mgmtNames.has(p.default_name || p.name);
+  const mgmtPorts = etherPorts.filter(isMgmt);
+  const rowEtherPorts = etherPorts.filter((p) => !isMgmt(p));
+  // The faceplate is drawn as one piece, laid out like the unit, and scaled to
+  // the room there is, so the ports grow and shrink with the window rather
+  // than wrapping (#582). Its natural width is measured, not worked out, so
+  // every group counts.
+  const [plateEl, plateRef] = useState<HTMLDivElement | null>(null);
+  const [plateSize, setPlateSize] = useState({ w: 0, h: 0 });
+  useEffect(() => {
+    if (!plateEl || typeof ResizeObserver === 'undefined') return;
+    // offsetWidth is the size before the scale; a transform doesn't change it.
+    const ro = new ResizeObserver(() => setPlateSize({ w: plateEl.offsetWidth, h: plateEl.offsetHeight }));
+    ro.observe(plateEl);
+    return () => ro.disconnect();
+  }, [plateEl]);
+  // The room inside the faceplate, from the full-width wrapper: the faceplate
+  // itself is only as wide as what it holds.
+  // Drawn ports sit close, like the jacks on the unit; the plain tiles keep their room.
+  const lean = portStyle === 'ports';
+  const tileGap = lean ? 2 : 4;
+  const groupGap = lean ? 16 : 30;
+  const bankGap = lean ? 6 : 10;
+  const platePadX = lean ? 16 : 26;
+  const platePadY = lean ? 14 : 22;
+  // Printed, the faceplate fits the paper's width, not the window's (#630).
+  const { printing } = usePrinting();
+  const room = printing ? Math.min(rackWidth, PRINT_PAGE_PX - FACEPLATE_CHROME_PX) : rackWidth;
+  const plateZoom = plateScale(room - 2 * platePadX, plateSize.w);
+  const columns = plateColumns(density, rowEtherPorts.length);
+  // Even ports on the top row (2 4 6 8 over 1 3 5 7), as on MikroTik's
+  // switches (#582), or odd if chosen (#277). Remembered per model in this
+  // browser: every unit of a model is the same.
   const evenTopKey = `faceplate.evenTop.${(deviceModel || 'unknown').toLowerCase()}`;
   const [evenOnTop, setEvenOnTop] = useState<boolean>(() => {
     try { return resolveEvenOnTop(localStorage.getItem(evenTopKey), modelLayout); } catch { return resolveEvenOnTop(null, modelLayout); }
@@ -1738,18 +1984,32 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
     setEvenOnTop(v);
     try { localStorage.setItem(evenTopKey, v ? '1' : '0'); } catch { /* private mode */ }
   };
-  const etherBanks = staggerBlocks(etherPorts, columns, evenOnTop);
+  const etherBanks = staggerBlocks(rowEtherPorts, columns, evenOnTop);
   // Only offered when the ports actually sit in two rows: a control that moves
   // nothing reads as broken.
   const staggered = etherBanks.some((b) => b.bottom.length > 0);
-  const sfpArrangement = arrangeSfp(individualSfpPorts, modelLayout, columns);
+  // On one line each group keeps its own rows: the ethernet row length means
+  // nothing to the cages beside it (one ether port on a CRS518).
+  const sfpArrangement = arrangeSfp(individualSfpPorts, modelLayout, plateColumns(density, individualSfpPorts.length));
   const cageGroups: StaggerBlock<QsfpCage>[] | null = modelLayout?.qsfpStacked ? stackCages(qsfpCages) : null;
-  const cageRows = cageGroups
-    ? [qsfpCages]
-    : chunkRows(qsfpCages, Math.max(1, Math.floor(columns / 4)));
-  const bridgeRows = chunkRows(bridgePorts, columns);
-  const bondRows = chunkRows(bondPorts, columns);
+  // Bridges and bonds sit in their own box beside the faceplate and wrap to the page.
+  const virtualColumns = resolveColumns('auto', rackWidth - 2 * platePadX, portStyle === 'ports' ? PORTS_TILE_PX : TILE_PX);
+  const bridgeRows = chunkRows(bridgePorts, virtualColumns);
+  const bondRows = chunkRows(bondPorts, virtualColumns);
 
+
+  // Management port, apart from the ethernet rows, at the right-hand end as on
+  // a CRS354 (#582).
+  const mgmtGroup = mgmtPorts.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
+                <div className="mono" style={{ fontSize: 10, color: 'var(--ink-4)', letterSpacing: '.1em' }} title="Out-of-band management port">MGMT</div>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  {mgmtPorts.map(port => (
+                    <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} poe={poeCapable.has(port.name)} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
+                  ))}
+                </div>
+              </div>
+            );
 
   if (isLoading) {
     return <div className="flex items-center justify-center h-48 text-gray-400">Loading ports...</div>;
@@ -1766,6 +2026,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
   }
 
   return (
+    <PortColorContext.Provider value={portColorCtx}>
     <div className="space-y-4">
       {/* Selection bar. It overlays the top of the card below instead of
           taking space in the flow: appearing on the first click of a
@@ -1799,6 +2060,16 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
               style={{ padding: '5px 10px', borderRadius: 5, background: 'transparent', color: 'var(--ink-3)', border: '1px solid var(--line)' }}
               onClick={() => setSelectedPorts(new Set())}
             >Clear</button>
+            {canWrite && (
+              <button
+                className="btn-secondary text-[11px] flex items-center gap-[6px]"
+                style={{ padding: '5px 10px' }}
+                title="Tags kept in MikroTik Manager, shown on the faceplate with Port colors set to Tags"
+                onClick={() => setTagPorts(Array.from(selectedPorts))}
+              >
+                <Tag className="w-3 h-3" /> Tags…
+              </button>
+            )}
             {canWrite && singlePort && (
               <button
                 className="btn-primary text-[11px]"
@@ -1882,7 +2153,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 18, flexWrap: 'wrap', gap: '8px 16px' }}>
             <div>
               <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
-                Switch faceplate · {physicalPorts.length} physical{bridgePorts.length + bondPorts.length > 0 ? ` · ${bridgePorts.length + bondPorts.length} virtual` : ''}
+                {stacked ? <Link to={`/devices/${deviceId}?tab=ports`} className="hover:underline">{deviceName || `Device ${deviceId}`}</Link> : 'Switch Faceplate'} · {physicalPorts.length} physical{bridgePorts.length + bondPorts.length > 0 ? ` · ${bridgePorts.length + bondPorts.length} virtual` : ''}
               </div>
               <div className="mono text-[11px] mt-[2px]" style={{ color: 'var(--ink-3)' }}>
                 click to select · shift for multi · double-click to configure
@@ -1892,7 +2163,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
               {([['up', 'var(--accent)', ports.filter(p => !p.disabled && p.running).length], ['down', 'var(--bad)', ports.filter(p => !p.disabled && !p.running).length], ['disabled', 'var(--ink-4)', ports.filter(p => p.disabled).length], ['selected', 'var(--accent)', selectedPorts.size]] as [string,string,number][]).map(([l, c, n]) => (
                 <span key={l} className="mono text-[11px]" style={{ display: 'flex', alignItems: 'center', gap: 5, color: 'var(--ink-3)' }}>
                   {portStyle === 'ports' ? (
-                    // Drawn ports: the swatch is a small port frame in that state's colours.
+                    // Drawn ports: the swatch is a small port frame in that state's colors.
                     <span style={{
                       width: 10, height: 10, borderRadius: 3, flexShrink: 0,
                       border: `1.5px ${l === 'disabled' ? 'dashed' : 'solid'} ${l === 'up' || l === 'selected' ? 'var(--accent)' : 'var(--port-frame-off)'}`,
@@ -1905,13 +2176,54 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
                   {l} <span className="num-tab" style={{ color: 'var(--ink-2)' }}>{n}</span>
                 </span>
               ))}
-              {/* Each bond's colour, as its member ports are shaded on the faceplate. */}
+              {/* Each bond's color, as its member ports are shaded on the faceplate. */}
               {bondPorts.map((b) => (
                 <span key={b.name} className="mono text-[11px]" style={{ display: 'flex', alignItems: 'center', gap: 5, color: 'var(--ink-3)' }}
                   title={`Bond ${b.name}: ${(b.config_json?.slaves ?? '').split(',').map((x: string) => x.trim()).filter(Boolean).join(', ') || 'no members'}`}>
                   <span style={{ width: 10, height: 10, borderRadius: 3, flexShrink: 0, background: `color-mix(in srgb, ${bondColor(b.name)} 30%, transparent)`, border: `1.5px solid ${bondColor(b.name)}` }} />
                   {b.name}
                 </span>
+              ))}
+              {/* Port colors (#590, #631): off, or this device's ports lit by their tags, VLANs, bridge or 802.1X. Stacked, the page chooses. */}
+              {/* Every switch's faceplate on one page (#631): the Devices page's Faceplates view. */}
+              {!stacked && (
+                <Link to="/devices?type=SW&view=faceplates" className="mono text-[11px] hover:underline print:hidden" style={{ color: 'var(--accent)' }}
+                  title="Every switch's faceplate, one above the other">
+                  All faceplates
+                </Link>
+              )}
+              {!stacked && <span className="mono text-[11px]" style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--ink-3)' }}>
+                Port colors
+                <span role="radiogroup" aria-label="Port colors" style={{ display: 'flex', border: '1px solid var(--line)', borderRadius: 6, padding: 1 }}>
+                  {PORT_COLOR_MODES.map(({ mode: m, label, title }) => (
+                    <button key={m} type="button" role="radio" aria-checked={colorMode === m} disabled={!canWrite || colorMut.isPending}
+                      onClick={() => colorMode !== m && colorMut.mutate(m)}
+                      title={title}
+                      className="mono text-[11px]"
+                      style={{ padding: '1px 7px', borderRadius: 4, border: 0, cursor: canWrite ? 'pointer' : 'default',
+                        background: colorMode === m ? 'var(--accent)' : 'transparent', color: colorMode === m ? '#fff' : 'var(--ink-3)' }}>
+                      {label}
+                    </button>
+                  ))}
+                </span>
+              </span>}
+              {colorMode === 'bridges' && deviceBridges.map((b) => (
+                <BridgeColorSwatch key={b} name={b} picked={bridgeColors.get(b)} canWrite={canWrite} />
+              ))}
+              {colorMode === 'dot1x' && (
+                <span className="mono text-[11px]" style={{ display: 'flex', alignItems: 'center', gap: 5, color: 'var(--ink-3)' }}>
+                  <span style={{ width: 12, height: 4, borderRadius: 2, background: DOT1X_COLOR, boxShadow: `0 0 5px ${DOT1X_COLOR}`, flexShrink: 0 }} />
+                  {!dot1x ? 'reading 802.1X…' : dot1x.supported === false ? 'no 802.1X on this device' : `802.1X on ${dot1xPorts?.size ?? 0} port${dot1xPorts?.size === 1 ? '' : 's'}`}
+                </span>
+              )}
+              {colorMode === 'tags' && deviceTags.map((t) => (
+                <span key={t.id} className="mono text-[11px]" style={{ display: 'flex', alignItems: 'center', gap: 5, color: 'var(--ink-3)' }} title={`${t.here} port${t.here === 1 ? '' : 's'} here`}>
+                  <span style={{ width: 12, height: 4, borderRadius: 2, background: t.color, boxShadow: `0 0 5px ${t.color}`, flexShrink: 0 }} />
+                  {t.name}
+                </span>
+              ))}
+              {colorMode === 'vlans' && deviceVlans.map((id) => (
+                <VlanColorSwatch key={id} vlan={id} name={vlanNames.get(id)} picked={vlanColors.get(id)} canWrite={canWrite} />
               ))}
               {/* Requested alongside wrapping: "maybe put them in multiple rows,
                   or make it user customizable". Fit-to-width is the default and
@@ -1930,7 +2242,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
                   {/* The effective count is shown so that "fit to width" is not
                       mysterious, and so a group that already fits on one row
                       reads as "nothing needed to change" rather than broken. */}
-                  <option value="auto">{densityLabel('auto', columns)}</option>
+                  <option value="auto">{`Fit to width (${Math.round(plateZoom * 100)}%)`}</option>
                   {DENSITY_OPTIONS.map((d) => (
                     <option key={d} value={d}>{densityLabel(d, d)}</option>
                   ))}
@@ -1944,8 +2256,8 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
                   className="mono text-[11px] bg-transparent outline-none cursor-pointer"
                   style={{ color: 'var(--ink-2)' }}
                 >
-                  <option value="odd">top row 1 3 5</option>
                   <option value="even">top row 2 4 6</option>
+                  <option value="odd">top row 1 3 5</option>
                 </select>
               </label>}
             </div>
@@ -1957,8 +2269,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
           <div style={{ display: 'flex', alignItems: 'stretch', gap: 16, flexWrap: 'wrap' }}>
           <div style={{
             background: 'linear-gradient(180deg, var(--faceplate-from), var(--faceplate-to))',
-            border: '1px solid var(--faceplate-border)', borderRadius: 8, padding: '22px 26px',
-            display: 'flex', gap: 30, alignItems: 'flex-start', flexWrap: 'wrap', rowGap: 22, justifyContent: 'center',
+            border: '1px solid var(--faceplate-border)', borderRadius: 8, padding: `${platePadY}px ${platePadX}px`,
             boxShadow: 'inset 0 0 0 2px var(--faceplate-inset), inset 0 1px 0 rgba(255,255,255,0.02)',
             position: 'relative', flex: '1 1 auto', minWidth: 0,
           }}>
@@ -1967,22 +2278,33 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
                 {deviceModel}
               </div>
             )}
+            {/* Takes the height of the scaled faceplate, which a transform doesn't give back. */}
+            <div style={{
+              position: 'relative', margin: '0 auto', height: Math.ceil(plateSize.h * plateZoom),
+              width: Math.ceil(plateSize.w * plateZoom),
+            }}>
+            <div ref={plateRef} data-plate style={{
+              position: 'absolute', top: 0, left: 0,
+              width: 'max-content',
+              transform: plateZoom < 1 ? `scale(${plateZoom})` : undefined, transformOrigin: 'top left',
+              display: 'flex', gap: groupGap, alignItems: 'flex-start',
+            }}>
             {/* ETH group — staggered banks, odd above even (or the reverse, #277), wrapping by density */}
-            {etherPorts.length > 0 && (
+            {rowEtherPorts.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
                 <div className="mono" style={{ fontSize: 10, color: 'var(--ink-4)', letterSpacing: '.1em' }}>ETH</div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: bankGap }}>
                   {etherBanks.map((bank, bi) => (
-                    <div key={bi} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                      <div style={{ display: 'flex', gap: 4 }}>
+                    <div key={bi} style={{ display: 'flex', flexDirection: 'column', gap: tileGap }}>
+                      <div style={{ display: 'flex', gap: tileGap }}>
                         {bank.top.map(port => (
-                          <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
+                          <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} poe={poeCapable.has(port.name)} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
                         ))}
                       </div>
                       {bank.bottom.length > 0 && (
-                        <div style={{ display: 'flex', gap: 4 }}>
+                        <div style={{ display: 'flex', gap: tileGap }}>
                           {bank.bottom.map(port => (
-                            <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
+                            <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} poe={poeCapable.has(port.name)} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
                           ))}
                         </div>
                       )}
@@ -2002,29 +2324,29 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
                     maxWidth of 52px per port against a real 50px per port, so
                     the wrap could never trigger — it missed by 2px each. */}
                 {sfpArrangement.kind === 'rows' ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: tileGap }}>
                     {sfpArrangement.rows.map((row, ri) => (
-                      <div key={ri} style={{ display: 'flex', gap: 4 }}>
+                      <div key={ri} style={{ display: 'flex', gap: tileGap }}>
                         {row.map(port => (
-                          <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
+                          <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} poe={poeCapable.has(port.name)} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
                         ))}
                       </div>
                     ))}
                   </div>
                 ) : (
                   /* Model-specific: banks of four, even ports above odd. */
-                  <div style={{ display: 'flex', gap: 10 }}>
+                  <div style={{ display: 'flex', gap: bankGap }}>
                     {sfpArrangement.banks.map((bank, bi) => (
-                      <div key={bi} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                        <div style={{ display: 'flex', gap: 4 }}>
+                      <div key={bi} style={{ display: 'flex', flexDirection: 'column', gap: tileGap }}>
+                        <div style={{ display: 'flex', gap: tileGap }}>
                           {bank.top.map(port => (
-                            <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
+                            <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} poe={poeCapable.has(port.name)} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
                           ))}
                         </div>
                         {bank.bottom.length > 0 && (
-                          <div style={{ display: 'flex', gap: 4 }}>
+                          <div style={{ display: 'flex', gap: tileGap }}>
                             {bank.bottom.map(port => (
-                              <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
+                              <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} poe={poeCapable.has(port.name)} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
                             ))}
                           </div>
                         )}
@@ -2035,38 +2357,48 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
               </div>
             )}
 
-            {/* QSFP cages — grouped into rows so a chassis full of cages folds
-                rather than running off the side. Models with stacked cages put
-                the even cage above its odd neighbour. A single-mode cage is one
-                real port, so it draws one box; breakout cages draw their lanes. */}
-            {cageRows.map((cageRow, cri) => (
-            <div key={`cagerow-${cri}`} style={{ display: 'flex', gap: 30, alignItems: 'flex-start' }}>
-            {(cageGroups ?? cageRow.map(c => ({ top: [c], bottom: [] as QsfpCage[] }))).map((group, gi) => (
-              <div key={gi} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {[...group.top, ...group.bottom].map(cage => {
-              const tiles = cageTiles(cage);
-              return (
-                <div key={cage.key}>
-                  <div className="mono" style={{ fontSize: 10, color: 'var(--ink-4)', letterSpacing: '.1em', marginBottom: 6 }}>{cage.label}</div>
-                  <div style={{
-                    display: 'flex', gap: 4,
-                    // Drawn ports: a broken-out cage's lanes sit in one cage outline (#412).
-                    ...(portStyle === 'ports' && tiles.length > 1
-                      ? { gap: 2, padding: '3px 3px 0', border: '1.5px solid var(--port-frame-off)', borderRadius: 8 } : {}),
-                  }}>
-                    {tiles.map((lane) => {
-                      return (
-                        <PortTile key={lane.name} port={lane} bond={tileBond(lane)} wholeCage={tiles.length === 1} selected={selectedPorts.has(lane.name)} hovered={hoveredPort === lane.name} watts={poeWattsMap[lane.name]} errors={portErrMap[lane.name]} optic={opticMap[lane.name]} onClick={e => togglePort(lane.name, e)} onMouseEnter={() => setHoveredPort(lane.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(lane)} />
-                      );
-                    })}
-                  </div>
+            {/* QSFP cages under one heading, like the SFP group, and stacked
+                with the same spacing as the ethernet rows so each cage lines up
+                with a row of ports (#582). Models with stacked cages put the even
+                cage above its odd neighbour. An empty cage or a single 40G/100G
+                module is one port, named after its cage; a breakout draws its
+                lanes in one cage outline. */}
+            {qsfpCages.length > 0 && (
+              <div>
+                <div className="mono" style={{ fontSize: 10, color: 'var(--ink-4)', letterSpacing: '.1em', marginBottom: 6 }}>
+                  QSFP{qsfpCages.length > 1 ? ` · 1–${qsfpCages.length}` : ''}
                 </div>
-              );
-              })}
+                <div style={{ display: 'flex', gap: tileGap, alignItems: 'flex-start' }}>
+                  {(cageGroups ? cageGroups.map((g) => [...g.top, ...g.bottom]) : qsfpCages.map((c) => [c])).map((column, ci) => (
+                    <div key={ci} style={{ display: 'flex', flexDirection: 'column', gap: tileGap }}>
+                      {column.map((cage) => {
+                        const tiles = cageTiles(cage);
+                        if (tiles.length === 1) {
+                          const lane = tiles[0];
+                          return (
+                            <PortTile key={cage.key} port={lane} label={cage.label} bond={tileBond(lane)} wholeCage selected={selectedPorts.has(lane.name)} hovered={hoveredPort === lane.name} watts={poeWattsMap[lane.name]} poe={poeCapable.has(lane.name)} errors={portErrMap[lane.name]} optic={opticMap[lane.name]} onClick={e => togglePort(lane.name, e)} onMouseEnter={() => setHoveredPort(lane.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(lane)} />
+                          );
+                        }
+                        return (
+                          <div key={cage.key} title={`${cage.label}, broken out`} style={{
+                            display: 'flex', gap: tileGap, borderRadius: 8,
+                            // An outline, which takes no room, so the lanes stay in line with the rows beside them.
+                            ...(portStyle === 'ports' ? { outline: '1.5px solid var(--port-frame-off)', outlineOffset: 1 } : {}),
+                          }}>
+                            {tiles.map((lane) => (
+                              <PortTile key={lane.name} port={lane} bond={tileBond(lane)} selected={selectedPorts.has(lane.name)} hovered={hoveredPort === lane.name} watts={poeWattsMap[lane.name]} poe={poeCapable.has(lane.name)} errors={portErrMap[lane.name]} optic={opticMap[lane.name]} onClick={e => togglePort(lane.name, e)} onMouseEnter={() => setHoveredPort(lane.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(lane)} />
+                            ))}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
               </div>
-            ))}
+            )}
+            {mgmtGroup}
             </div>
-            ))}
+            </div>
           </div>
           {/* Virtual interfaces (bridges, bonds) are not on the front panel, so
               they sit in their own box beside it rather than among the physical
@@ -2084,11 +2416,11 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
               {bridgePorts.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
                   <div className="mono" style={{ fontSize: 10, color: 'var(--ink-4)', letterSpacing: '.1em' }}>BRIDGE</div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: tileGap }}>
                     {bridgeRows.map((row, ri) => (
-                      <div key={ri} style={{ display: 'flex', gap: 4 }}>
+                      <div key={ri} style={{ display: 'flex', gap: tileGap }}>
                         {row.map(port => (
-                          <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
+                          <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} poe={poeCapable.has(port.name)} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
                         ))}
                       </div>
                     ))}
@@ -2100,11 +2432,11 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
               {bondPorts.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
                   <div className="mono" style={{ fontSize: 10, color: 'var(--ink-4)', letterSpacing: '.1em' }}>BOND</div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: tileGap }}>
                     {bondRows.map((row, ri) => (
-                      <div key={ri} style={{ display: 'flex', gap: 4 }}>
+                      <div key={ri} style={{ display: 'flex', gap: tileGap }}>
                         {row.map(port => (
-                          <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
+                          <PortTile key={port.name} port={port} bond={tileBond(port)} selected={selectedPorts.has(port.name)} hovered={hoveredPort === port.name} watts={poeWattsMap[port.name]} poe={poeCapable.has(port.name)} errors={portErrMap[port.name]} optic={opticMap[port.name]} onClick={e => togglePort(port.name, e)} onMouseEnter={() => setHoveredPort(port.name)} onMouseLeave={() => setHoveredPort(null)} onDoubleClick={() => canWrite && openEditPanel(port)} />
                         ))}
                       </div>
                     ))}
@@ -2120,8 +2452,16 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
       </div>
 
       {/* Port throughput + info — shown when exactly one port is selected */}
-      {selectedPorts.size === 1 && (() => {
+      {!stacked && selectedPorts.size === 1 && (() => {
         const portName = Array.from(selectedPorts)[0];
+        const info = ports.find((p) => p.name === portName)?.bridgeInfo;
+        const bridgeRow = info?.bridge ? ports.find((p) => isBridge(p) && p.name === info.bridge) : undefined;
+        const filtering = bridgeRow?.config_json?.['vlan-filtering'];
+        const vlanSummary = portVlanSummary(
+          info,
+          filtering == null ? null : filtering === 'true' || filtering === 'yes',
+          new Map(vlans.filter((v) => v.name && (!v.bridge || v.bridge === info?.bridge)).map((v) => [v.vlan_id, v.name!])),
+        );
         return (
           <div className="space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-stretch">
@@ -2141,7 +2481,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
                 />
               </div>
               <div className="md:col-span-1">
-                <PortInfoCard deviceId={deviceId} portName={portName} errors={portErrMap[portName]} errorsPerMin={portErrors?.errors_per_min} flapsPerHour={portErrors?.flaps_per_hour} optic={opticMap[portName]} dropDb={optics?.drop_db} />
+                <PortInfoCard deviceId={deviceId} portName={portName} port={ports.find((p) => p.name === portName)} errors={portErrMap[portName]} errorsPerMin={portErrors?.errors_per_min} flapsPerHour={portErrors?.flaps_per_hour} optic={opticMap[portName]} dropDb={optics?.drop_db} vlan={vlanSummary} />
               </div>
             </div>
             <PortClientsCard deviceId={deviceId} portName={portName} />
@@ -2150,12 +2490,12 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
       })()}
 
       {/* Port table. The Comment column only shows when some port has one (#290). */}
-      <div className="card overflow-hidden">
+      {!stacked && <div className="card overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full">
             <thead>
               <tr style={{ borderBottom: '1px solid var(--line)' }}>
-                {['PORT', 'STATUS', 'SPEED', 'MTU', 'PVID', 'BRIDGE', 'MAC', ...(anyComment ? ['COMMENT'] : []), ''].map((h, i) => (
+                {['PORT', 'STATUS', 'SPEED', 'MTU', 'PVID', 'HORIZON', 'BRIDGE', 'MAC', ...(anyComment ? ['COMMENT'] : []), ''].map((h, i) => (
                   <th key={i} className="table-header px-4 py-[10px] text-left">{h}</th>
                 ))}
               </tr>
@@ -2223,6 +2563,8 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
                     </td>
                     <td className="px-4 py-[10px]"><span className="mono num-tab text-[11.5px]" style={{ color: 'var(--ink-3)' }}>{port.mtu || '—'}</span></td>
                     <td className="px-4 py-[10px]"><span className="mono num-tab text-[11.5px]" style={{ color: 'var(--ink-3)' }}>{port.bridgeInfo?.pvid ?? '—'}</span></td>
+                    {/* The bridge port's horizon (#643): ports sharing a number don't forward to each other. */}
+                    <td className="px-4 py-[10px]"><span className="mono num-tab text-[11.5px]" style={{ color: 'var(--ink-3)' }}>{portHorizon(port.bridgeInfo) ?? '—'}</span></td>
                     <td className="px-4 py-[10px]">
                       {bridgeOf(port) ? (
                         <span className="inline-flex items-center gap-[6px]">
@@ -2278,7 +2620,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
             </tbody>
           </table>
         </div>
-      </div>
+      </div>}
 
       {/* Port config modal */}
       {editingPort && (
@@ -2481,7 +2823,13 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
                     Set on the bond, <span className="font-mono">{editingMemberOf}</span>: a bond member doesn&apos;t take part in the bridge itself.
                   </p>
                 ) : (
-                  <VlanRoleFields form={editForm} set={(fn) => setEditForm((f) => ({ ...f, ...fn(f) }))} vlans={vlans} />
+                  <>
+                    <VlanRoleFields form={editForm} set={(fn) => setEditForm((f) => ({ ...f, ...fn(f) }))} vlans={vlans} />
+                    {changeBackShown && (
+                      <ChangeBackFields value={changeBack} set={setChangeBack}
+                        error={changeBack.on ? revertAtError(changeBack.at) : null} />
+                    )}
+                  </>
                 )}
               </div>
 
@@ -2502,7 +2850,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
               <div className="flex items-center justify-end gap-3 pt-2">
                 <button onClick={() => setEditingPort(null)} className="btn-secondary">Cancel</button>
                 <ReviewChangesButton
-                  deviceName={deviceName} disabled={isPending || !!mtuError} applyLabel="Apply"
+                  deviceName={deviceName} disabled={isPending || !!mtuError || !!portVlanError} applyLabel="Apply"
                   onApply={() => { void handleSave(); }}
                   requests={() => {
                     const name = editingPort.name;
@@ -2515,7 +2863,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
                 />
                 <button
                   onClick={() => { void handleSave(); }}
-                  disabled={isPending || !!mtuError}
+                  disabled={isPending || !!mtuError || !!portVlanError}
                   className="btn-primary flex items-center gap-2"
                 >
                   {isPending ? (
@@ -2651,7 +2999,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
               <div className="flex items-center justify-end gap-3 pt-2">
                 <button onClick={() => setShowCreateTrunkModal(false)} className="btn-secondary">Cancel</button>
                 <button
-                  disabled={createBondMutation.isPending || bondVlanMutation.isPending || !createTrunkForm.name}
+                  disabled={createBondMutation.isPending || bondVlanMutation.isPending || !createTrunkForm.name || !!vlanRoleError(bondVlanForm)}
                   className="btn-primary flex items-center gap-2"
                   onClick={() => { void createBond(); }}
                 >
@@ -2815,7 +3163,7 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
                 <div className="flex items-center gap-3">
                   <button onClick={() => setEditingBond(null)} className="btn-secondary">Cancel</button>
                   <button
-                    disabled={updateBondMutation.isPending || bondVlanMutation.isPending}
+                    disabled={updateBondMutation.isPending || bondVlanMutation.isPending || !!vlanRoleError(bondVlanForm)}
                     className="btn-primary flex items-center gap-2"
                     onClick={() => { void saveBond(); }}
                   >
@@ -3113,6 +3461,8 @@ export default function SwitchPortDiagram({ deviceId, deviceName, deviceModel, a
           </div>
         </div>
       )}
+      {tagPorts && <PortTagsModal deviceId={deviceId} ports={tagPorts} onClose={() => setTagPorts(null)} />}
     </div>
+    </PortColorContext.Provider>
   );
 }

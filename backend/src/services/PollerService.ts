@@ -22,6 +22,7 @@ import { firewallPacketLogSql } from '../utils/firewallEventSql';
 import { runConfigHealth } from './changeGuard/configHealth';
 import { liftExpiredBlocks } from './clientBlock';
 import { runAllSources } from './clientIpSources';
+import { runAllConsoles } from './unifi';
 import { snapshotDue, CONFIG_CHANGE_LINE_SQL, type SnapshotReason } from '../utils/snapshotGate';
 import type { GuardDevice } from './changeGuard/ChangeGuard';
 import { cronMatches } from '../utils/cron';
@@ -261,6 +262,8 @@ export class PollerService {
   private readingIpSources = false;
   /** A run of refreshUpstreams is in progress. */
   private refreshingUpstreams = false;
+  /** The minute (ms since epoch / 60 000) this process last started scheduled backups. */
+  private backupMinute = -1;
   /** When start() ran: missed polls just after aren't counted (D507). */
   private startedAt: number | null = null;
   private relay: ReturnType<typeof createRedisConnection> | null = null;
@@ -720,7 +723,7 @@ export class PollerService {
       // Firmware update check — runs once per day
       const firmwareKey = 'task:firmware_check';
       const lastFirmware = await this.getTimestamp(firmwareKey);
-      // Dark Site Mode: each device contacts MikroTik itself for this, so on an
+      // Local-Only Mode: each device contacts MikroTik itself for this, so on an
       // isolated network it can only fail, once a day, on every device.
       if (appSettings['device_update_check_enabled'] !== false && now - lastFirmware > 86_400_000) {
         await this.setTimestamp(firmwareKey, now, 86_400_000);
@@ -741,7 +744,7 @@ export class PollerService {
           console.error('[Poller] Mirror update check error:', e));
       }
 
-      // RouterOS vulnerability list (#175) — once a day, unless Dark Site Mode
+      // RouterOS vulnerability list (#175) — once a day, unless Local-Only Mode
       // turned it off. One request to NVD and one to CISA for the whole fleet.
       const cveKey = 'task:cve_feed';
       const lastCve = await this.getTimestamp(cveKey);
@@ -823,6 +826,14 @@ export class PollerService {
           .finally(() => { this.readingIpSources = false; });
       }
 
+      // UniFi consoles' devices and clients, every minute (runAllConsoles
+      // skips a run while the last is still going).
+      const unifiKey = 'task:unifi_consoles';
+      if (now - await this.getTimestamp(unifiKey) > 55_000) {
+        await this.setTimestamp(unifiKey, now, 300_000);
+        runAllConsoles().catch((e) => console.error('[Poller] UniFi consoles error:', e));
+      }
+
       // Each online device's way up, for alert dependencies (D507).
       const upstreamKey = 'task:upstream_refresh';
       if (!this.refreshingUpstreams && now - await this.getTimestamp(upstreamKey) > 295_000) {
@@ -843,13 +854,16 @@ export class PollerService {
           .finally(() => { this.liftingBlocks = false; });
       }
 
-      // Scheduled backups — fire when the cron expression matches the current minute/hour.
-      // Redis key with 1-hour TTL prevents double-firing within the same cron window.
-      if (backupScheduleEnabled && cronMatches(backupScheduleCron, new Date(), appTimezone)) {
-        const backupKey = 'task:scheduled_backup';
-        const lastBackup = await this.getTimestamp(backupKey);
-        if (now - lastBackup > 3_600_000) {
-          await this.setTimestamp(backupKey, now, 3_600_000);
+      // Scheduled backups: once in each minute the cron expression matches. The
+      // scheduler ticks every 10 s, so the minute is claimed, in this process and
+      // in Redis for a second one. It used to be "not within an hour of the last
+      // run", which silently skipped a run whose time was moved to a few minutes
+      // ahead within an hour of the previous one, even across a restart (#641).
+      const tickDate = new Date(now);
+      const minute = Math.floor(now / 60_000);
+      if (backupScheduleEnabled && minute !== this.backupMinute && cronMatches(backupScheduleCron, tickDate, appTimezone)) {
+        this.backupMinute = minute;
+        if (await this.claimBackupMinute(minute)) {
           this.runScheduledBackups().catch((e) =>
             console.error('[Poller] Scheduled backup error:', e)
           );
@@ -891,8 +905,28 @@ export class PollerService {
     const results = await Promise.allSettled(
       devices.map((d) => backupService.createBackup(d, 'Scheduled backup', 'scheduled'))
     );
+    results.forEach((r, i) => {
+      if (r.status === 'rejected') {
+        const why = r.reason instanceof Error ? r.reason.message : String(r.reason);
+        console.error(`[Poller] Scheduled backup of ${devices[i].name} (id ${devices[i].id}) failed: ${why}`);
+      }
+    });
     const succeeded = results.filter((r) => r.status === 'fulfilled').length;
     console.log(`[Poller] Scheduled backup complete: ${succeeded}/${devices.length} succeeded`);
+  }
+
+  /**
+   * Claims a minute for scheduled backups across processes. True if this
+   * process got it, or if Redis can't be reached (the in-process minute still
+   * stops a repeat on the next tick).
+   */
+  private async claimBackupMinute(minute: number): Promise<boolean> {
+    try {
+      const { redis } = await import('../config/redis');
+      return (await redis.set(`task:scheduled_backup:${minute}`, String(Date.now()), 'EX', 180, 'NX')) === 'OK';
+    } catch {
+      return true;
+    }
   }
 
   /**
@@ -1589,6 +1623,7 @@ export class PollerService {
           .catch(() => null)
           .then((site) => alertService.dispatch('device_online', siteRecoveryMessage(site?.name ?? null), {
             cooldownKey: `device_online:site:${d.site_id ?? 'none'}`,
+            siteId: d.site_id ?? null,
           }))
           .catch(() => {});
       }
@@ -1944,6 +1979,7 @@ export class PollerService {
             details: nb.neighbor_identity || undefined,
             // Per site: the same address at two customers is two devices (P2-19).
             cooldownKey: `device_discovered:${siteId}:${nb.neighbor_address}`,
+            siteId: siteId || null,
           }
         ).catch(() => {});
       }
@@ -2130,6 +2166,7 @@ export class PollerService {
           await setAlert('site');
           alertService.dispatch('device_offline', siteOutageMessage(site.name, site.failing, site.total), {
             cooldownKey: `device_offline:site:${d?.site_id ?? 'none'}`,
+            siteId: d?.site_id ?? null,
           }).catch(() => {});
           return;
         }

@@ -33,6 +33,7 @@ cooldown that prevents a flapping device from flooding your channels.
 | `optic_degraded` | An optic's receive or transmit light is at least the threshold in dB away from the port's usual level, either way (default 3 dB; off by default), its receive light crosses an optional fixed limit, or the module is at 70 °C or more. See [Optic light levels](#optic-light-levels); the cooldown applies to each port separately |
 | `link_speed_drop` | A port linked below its usual speed, such as a 1G uplink at 100 Mbps, or is running at half duplex (off by default). A port's usual speed is the fastest it has linked at; a port that stays slower for 30 days takes the slower speed as its usual one, so a port moved to a slower device stops alerting by itself. Usually a damaged cable, a bad connector or a PoE injector, while the link stays up. Read with the slow poll and checked every 5 minutes; the cooldown (6 hours by default) applies to each port separately |
 | `scheduled_command_failed` | A [scheduled bulk command](commands.md#schedules) failed on a device, halted, or didn't run: missed while the manager was down, its account removed, or no device in a maintenance window (#359). On by default; each schedule can turn its own off |
+| `timed_change_failed` | A [timed port change](devices.md#timed-changes) didn't change back: the switch was off at the time, the port isn't back as it was, or the scheduler entry was removed from the switch early (#580). On by default |
 
 ### When a device counts as offline
 
@@ -72,8 +73,10 @@ behind it stops answering too. Those don't alert one by one: **Device offline** 
 device that went down and says how many devices are behind it.
 
 MikroTik Manager knows what's behind what from the [topology](topology.md): each device's
-way up, the managed device it reaches the manager through. It remembers the last way up seen
-while the device was online, since a device's links are cleared when it goes offline.
+way up, the managed device it reaches the manager through. A device the topology shows nothing
+managed above, reached through a [jump host](jump-hosts.md#adding-one) with a **Managed router**
+(its own jump host, or its site's default), goes up to that router. It remembers the last way up
+seen while the device was online, since a device's links are cleared when it goes offline.
 
 When a device goes offline:
 
@@ -166,7 +169,7 @@ only the intervals in which they grew, for a week.
   a **!**. It turns red when it reaches the `interface_errors` rate or the
   `interface_flapping` count; overflow alone stays yellow. Hovering gives the counts, and the
   port's info card shows the last hour broken down by kind, with the overflow rate apart.
-- **On the dashboard**, the Operations list names the affected ports per device.
+- **Monitor → Dashboard → Operations** lists the affected ports per device.
 
 The markers use the alert rules' thresholds even when the alerts themselves are off, so
 setting a threshold also sets where red begins.
@@ -244,8 +247,8 @@ already made and cannot undo.
 
 Every collected certificate is listed on the **device page** under System & Config, and
 across the fleet on the **Security** page — with its expiry date, days remaining, key type,
-and whether it is a certificate authority. Expiring and expired ones also appear on the
-**Operations** dashboard.
+and whether it is a certificate authority. Expiring and expired ones also appear under
+**Monitor → Dashboard → Operations**.
 
 Where a device has expired certificates, a **Hide expired** toggle appears above the list,
 remembered separately for the device page and the fleet view. It exists for certificates that
@@ -276,6 +279,33 @@ Email, Slack, Discord, Telegram, **ntfy** and **Gotify**. Channels are configure
 a channel without retyping them. They are stored encrypted with the same key as device
 passwords (SMTP password, bot and app tokens, Slack and Discord webhook URLs), and decrypted
 only to send. Channels saved before 0.24.50 are encrypted at the next start.
+
+### Channels per site
+
+A channel gets every alert unless you limit it under **Sites** on the channel: choose **Only
+these sites** and tick them (Discussion #589). Each branch's team can then have its own
+channel, for example its own Telegram chat on the same bot, and hear only about its sites.
+A limited channel gets:
+
+- alerts from devices in its sites
+- a site going quiet and coming back, and unmanaged neighbours discovered there
+- a changed host key on a jump host that belongs to one of its sites
+
+Alerts about the manager as a whole go only to channels set to **Every alert**: platform
+backups, scheduled commands, the CVE summary, and jump hosts shared by every site. Keep at
+least one such channel so they reach someone.
+
+**Sites** shows only when there is more than one site. Deleting a site takes it off every
+channel. A channel that was limited to that site alone is turned off, so it doesn't start
+receiving every alert. Turn it back on after choosing its new sites.
+
+### Channels per alert type
+
+A channel also gets every alert type unless you limit it under **Alert types**: choose **Only
+these** and tick the ones it should get (Discussion #589). With **Sites**, one bot can serve your
+team's channel with everything and a short channel per customer, for example only **Device goes
+offline**, **Device comes back online** and **Tunnel down** for their site. An alert still has to
+be turned on under **Alert rules** to reach any channel.
 
 ### Email
 
@@ -366,6 +396,23 @@ globally and forgotten. Managed under **Settings → Maintenance**.
 - A device that went offline during a window and is still offline when it ends alerts then.
 
 Through the API a window can repeat on any cron expression (`recurring_cron`, five fields).
+
+### Quick maintenance
+
+For work that starts now, open **Dashboard → Operations** or the **Topology** page for the site
+you're maintaining. Choose **Pause alerts**, then pick **30 minutes**, **1 hour**, **2 hours**, or
+**Until I turn it off** for the scope shown in the control (D589).
+
+While alerts are paused, the banner under the top bar shows the scope, when the pause ends, and
+who started it. Use **Turn off** in the banner to resume alerts, or choose **Manage alert pause**
+on the Operations dashboard or the Topology page to change the duration.
+
+- It covers every device in the site, also ones added while it's on. With **All sites** in view
+  it covers every device; that's for accounts not limited to particular sites.
+- It needs operator access to the site; everyone sees the banner.
+- It's a maintenance window underneath, listed under **Settings → Maintenance** marked
+  **Quick**, so it holds back everything a window does, offline alerts included. Turning it on
+  and off is in the audit log, and quick windows over for a week are cleared away.
 
 Before 0.24.37, windows made in the UI suppressed nothing: the form saved an empty device
 list, which matched no device, and repeating windows only ever worked once.

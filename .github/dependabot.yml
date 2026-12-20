@@ -51,6 +51,13 @@ updates:
       interval: "weekly"
       day: "monday"
 
+  - package-ecosystem: "docker"
+    directory: "/frontend"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+
   # Images in docker-compose.yml, pinned by digest (outside review O2).
   # Regenerate docker-compose.ghcr.yml in the same PR: npm run compose:generate.
   - package-ecosystem: "docker-compose"
@@ -81,3 +88,9 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
+    # CodeQL's init, autobuild and analyze must be the same version: bumped
+    # one at a time, each PR fails ("configuration for 4.39.6, running 4.39.5").
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"

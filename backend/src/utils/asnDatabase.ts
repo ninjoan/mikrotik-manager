@@ -4,7 +4,7 @@
  * traffic destinations, so 142.250.x.x reads as Google (#366).
  *
  * A copy is built into the image. A newer one is downloaded weekly to the
- * app_data volume unless Dark Site Mode turns that off, and whichever copy is
+ * app_data volume unless Local-Only Mode turns that off, and whichever copy is
  * newer is used. Lookups are served from memory: about 600,000 ranges, held
  * in typed arrays (roughly 15 MB) rather than objects.
  */
@@ -230,7 +230,7 @@ function loadFile(file: string, mtime: number): AsnTable {
   return t;
 }
 
-function download(url: string, dest: string): Promise<void> {
+export function download(url: string, dest: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const tmp = `${dest}.part`;
     const req = https.get(url, { timeout: 60_000, headers: { 'User-Agent': 'MikroTik-Manager' } }, (res) => {
@@ -241,6 +241,9 @@ function download(url: string, dest: string): Promise<void> {
         size += chunk.length;
         if (size > MAX_DOWNLOAD_BYTES) { req.destroy(new Error('download too large')); out.destroy(); }
       });
+      // A connection reset mid-body ends the response with an error, not 'end': without this the
+      // promise never settles and the .part file is left behind.
+      res.on('error', (e) => { out.destroy(); fs.rmSync(tmp, { force: true }); reject(e); });
       res.pipe(out);
       out.on('finish', () => {
         out.close();
@@ -292,7 +295,7 @@ async function refresh(allowDownload: () => Promise<boolean>): Promise<void> {
 
 /**
  * Load the newest copy, then download a fresh one when it's over a week old
- * and `allowDownload` says the internet may be used (Dark Site Mode). Checks
+ * and `allowDownload` says the internet may be used (Local-Only Mode). Checks
  * again every day. Doesn't block: lookups return null until a copy is loaded.
  */
 export function startAsnDatabase(allowDownload: () => Promise<boolean>): void {
@@ -315,6 +318,11 @@ export function asnStatus(): { loaded: boolean; ranges: number; builtAt: string 
     builtAt: table ? table.builtAt.toISOString() : null,
     error: lastError,
   };
+}
+
+/** The table in use, for building country and AS address lists (#594); null until one is loaded. */
+export function currentAsnTable(): AsnTable | null {
+  return table;
 }
 
 /** For tests. */

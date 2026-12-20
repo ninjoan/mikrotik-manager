@@ -1,6 +1,6 @@
 # Topology
 
-An automatically discovered map of how the fleet is connected.
+Open **Monitor → Topology** for an automatically discovered map of how the fleet is connected.
 
 ## One site, or one device, at a time
 
@@ -19,12 +19,16 @@ same map's, so a card moved here stays moved there.
 
 Neighbours are read on the slow poll from LLDP, CDP and MNDP. LLDP is treated as ground truth;
 where two protocols report the same neighbour, the lower-priority one is suppressed so a single
-link does not appear twice.
+link does not appear twice. If one managed device reports a cable over LLDP and the other
+over CDP, the map draws one LLDP link when both reports identify the same two devices and
+the same port at each end. For example, `bridge/ether5` matches `ether5`. Missing or
+conflicting port names keep those reports separate. Parallel cables stay distinct.
 
 **OSPF.** Neighbour discovery doesn't cross a WireGuard, GRE or IPsec tunnel, but OSPF does, so
-each OSPF adjacency the slow poll reads (the same ones as **Network Services → Routing**) is a link
-too (#373). Two managed routers are joined by one link showing both interfaces, unless the map
-already joins them. A router the manager doesn't manage becomes a node named by its router ID,
+each OSPF adjacency the slow poll reads is a link too (#373). Those adjacencies also appear
+under **Connectivity → Network Services → Routing**. Two managed routers are joined by one
+link showing both interfaces, unless the map already joins them. A router the manager
+doesn't manage becomes a node named by its router ID,
 so one router reached over several tunnels is one node. A lost adjacency stays on the map,
 drawn red and dashed and labelled *down*; hover a link for "(OSPF)". An interface with more than
 one OSPF neighbour is a shared segment rather than a link and is left out, as is a neighbour
@@ -35,6 +39,25 @@ a managed device's addresses for the two to be matched.
 is matched to a managed device by its MAC on the link, and an unmanaged one is a node named by its
 system ID. IS-IS runs over layer 2, so discovery usually draws that cable already, and then the
 adjacency adds nothing. Where OSPF and IS-IS both run between two routers, they're one link.
+
+**Tunnels** are links from their settings too (#627), so a tunnel no protocol runs over still
+shows: a policy-based IPsec tunnel, which has no interface, or a WireGuard or GRE tunnel without
+OSPF. A tunnel joins two managed devices when its far end is one of them:
+
+- an IPsec peer's, EoIP's, GRE's or IPIP's remote address is an address of the other device;
+- a WireGuard peer's endpoint is, or one of its allowed addresses is a single address (a /32) of
+  the other device, such as its end of the tunnel. An allowed network says nothing about which
+  device is behind it, so it isn't used;
+- an IPsec tunnel MikroTik Manager [set up itself](network-services.md#site-to-site-ipsec) joins
+  its two ends whatever NAT is between them.
+
+A tunnel is drawn dotted and named by its interface, or by the IPsec peer or tunnel; hover it for
+its kind, such as "(IPsec)". It's up when either end says so, and drawn red and dashed, *down*,
+when neither does. A WireGuard peer counts as up when its last handshake is under 15 minutes old.
+A tunnel the map already shows, because discovery or OSPF found the far end over it, stays one
+line. Disabled tunnels, and those to a device that isn't on the map, such as one in another site,
+are left out: choose all sites to see tunnels between sites. Untick **Tunnels** above the map to
+hide every tunnel, these and those discovery or OSPF found.
 
 Neighbours are matched to managed devices **by MAC before IP**, because a MAC is unique across
 the fleet and an address is not. Bidirectional pairs — where each device reports the other —
@@ -133,9 +156,10 @@ neighbour discovery saw has a MAC address that fits it.
 When several bridges claim to be root (an access point running a bridge of its own, say), the one
 the other switches point at wins, and it is marked with a ★.
 
-Each cable is drawn once, with the more telling role of its two ends. **Blocked** cables (a
-redundant path spanning tree has switched off) are drawn red and dashed, and a second cable
-between the same two switches gets its own edge. A redundant path you would otherwise never see
+Each cable is drawn once, with the more telling role of its two ends. A **root port** cable (a
+switch's uplink) is blue, and its moving dashes flow from the switch towards the root bridge.
+**Blocked** cables (a redundant path spanning tree has switched off) are drawn red and dashed,
+and a second cable between the same two switches gets its own edge. A redundant path you would otherwise never see
 is exactly what you want to know about before unplugging something.
 
 [Config Health](change-guard.md) separately flags:
@@ -200,6 +224,19 @@ unmanaged switch, so the top is its best guess. A device's way up only counts wh
 on the map between the two: CDP and MNDP can be heard through an unmanaged switch, which made
 devices look as if they went up to a switch they aren't cabled to.
 
+A site's [SNMP device](gateways.md) with the **Gateway** role, when discovery has it on the map, gets an **Internet** cloud
+above it, which becomes the top of that part of the map. The line between them is the gateway's
+WAN: the interfaces it reports a public address on. The cloud shows the address and the ISP that
+owns it, from the IP-to-ASN database that names traffic destinations, with the AS number on
+hover. It turns red
+and dashed while every WAN is down by the gateway's last read. The gateway is the neighbour
+whose address is one of the gateway's own, or whose name is its SNMP system name when no other
+SNMP device in the site shares it; the
+[client's connection path](clients.md#where-the-data-comes-from) ends the same way. Double-click
+the card to open the gateway's page. SNMP devices with another role (a switch, an access point)
+take their name and role's icon on the map, without a cloud. On a map you've arranged, it goes above the gateway wherever you
+put that. A topology viewer account sees whether the WAN is up and the ISP's name, not the address.
+
 **Display → Layout** lays the map out **Top down** (the default) or **Left to right**, the same
 tree turned on its side. It applies to cards you haven't moved; **Arrange** lays out the rest.
 The choice is remembered in your browser. Every detailed card is the same width, so a device
@@ -232,15 +269,27 @@ but their changes aren't saved.
 
 Once arranged, the map holds still. A new link, a new node or a refresh doesn't move anything,
 and the view isn't refitted. A new device, or a client list you open, appears next to what it
-connects to. **Arrange** lays the cards in view out automatically again, each under its uplink,
+connects to; if a card you arranged is already in that spot, it takes the nearest free place
+along the same row instead. **Arrange** lays the cards in view out automatically again, each under its uplink,
 and keeps the sides you chose for links to attach at. **Reset layout** forgets both: where
 cards were moved to and which sides links attach at. Either one changes the shared drawing, for
 everyone.
 
-Any link, discovered or drawn, can be given a colour from its menu, to pick out trunks, say
-(#260); **Default** goes back to the colour its kind gives it. A link that goes down or is
-blocked by spanning tree turns red whatever its colour, and gets its colour back once it's healthy
-(#403). Colours are kept when the layout is reset.
+The lock button with the map's zoom buttons, at the bottom left, locks the map. Locked, nothing
+on it moves: dragging doesn't pan the map or move cards, the scroll wheel and a pinch don't zoom,
+and the minimap doesn't move the view, so scrolling down the page past the map leaves it as it
+is. Clicking a card or a link still opens it, and the zoom and fit buttons still work. The lock
+is remembered in your browser. Turning on **Connect Mode** unlocks the map, since drawing a link
+needs dragging.
+
+**Pause alerts** in the toolbar pauses the site's alerts before you reboot or change something,
+the same as on the Operations dashboard: see
+[Quick maintenance](alerting.md#quick-maintenance).
+
+Any link, discovered or drawn, can be given a color from its menu, to pick out trunks, say
+(#260); **Default** goes back to the color its kind gives it. A link that goes down or is
+blocked by spanning tree turns red whatever its color, and gets its color back once it's healthy
+(#403). Colors are kept when the layout is reset.
 
 Links are curved: they leave the bottom of the upper card and enter the top of the lower one, or
 run side to side between cards on the same row, and follow the cards as they move. **Display →
@@ -269,7 +318,14 @@ or dark theme. It's named after what it shows and the day, for example
 
 **Show clients** adds a chip under each switch, access point or unmanaged neighbour with the
 number of clients connected through it (and how many are on Wi-Fi). Click a chip to show each
-client; click it again to fold them back. Click a client to open it.
+client; click it again to fold them back. Click a client to open it. **Expand clients** opens every
+chip at once and **Collapse clients** folds them all again (#644); on a map with more than 300
+clients, Expand asks first.
+
+Chips and clients stay with their device (#644). Drag a device and its chip and open clients move
+with it; drag a chip and its clients follow. Where you put a chip or a client is kept as its place
+next to its device, so it opens there again after the device has moved, after you fold and reopen
+it, and for everyone else.
 
 Tick **By VLAN** to open a chip into one chip per VLAN first, each with its count, and open those
 to see their clients (#296). A guest VLAN with hundreds of phones then stays folded while the few
@@ -360,7 +416,7 @@ discovery found but the platform doesn't manage. Handles work from any side.
 Hand-drawn links are purple and dashed so they can't be mistaken for discovered ones. Click one
 to type the port at each end and a label, shown on the link as `ether5 ↔ sfp1 · trunk` (#260). To remove
 one, use the × on its label or click it and choose **Remove**. All of them are also listed under
-**Links drawn by hand** below the map, each with a **Remove** button.
+**Links Drawn by Hand** below the map, each with a **Remove** button.
 
 A neighbour you linked stays on the map, marked *no longer seen by discovery*, if discovery stops
 seeing it, so the link can still be removed. Links drawn before this release were carried over.
@@ -401,7 +457,7 @@ topology map and nothing else: no sidebar or search, only the site to map, the t
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/topology` | The map: devices, links, spanning tree, your nodes, hand-drawn links (`handLinks`), the saved arrangement (`layout`) and hidden links (`hiddenLinks`). Add `?clients=1` for client devices |
+| `GET` | `/api/topology` | The map: devices, links, spanning tree, your nodes, hand-drawn links (`handLinks`), the saved arrangement (`layout`), hidden links (`hiddenLinks`) and the internet above each SNMP gateway on the map (`internet`: the gateway's neighbour id `extId`, and its WAN interfaces with public addresses). Add `?clients=1` for client devices |
 | `POST` | `/api/topology/nodes` | Add a node: `name`, `kind`, optional `address` and `notes` |
 | `PUT` / `DELETE` | `/api/topology/nodes/:id` | Edit or delete a node (its links go with it) |
 | `POST` | `/api/topology/hand-links` | Draw a link: `{"a": {"kind": "device", "ref": 1}, "b": {"kind": "node", "ref": 4}, "label": "WAN"}`. `kind` is `device`, `node` or `external` (a neighbour's map id, `ext-…`, with an optional `name`) |
@@ -411,5 +467,5 @@ topology map and nothing else: no sidebar or search, only the site to map, the t
 | `POST` / `DELETE` | `/api/topology/manual-links` | The older form, for scripts: a link between two managed devices (`from_device_id`, `to_device_id`) |
 | `POST` | `/api/topology/hidden-links` | Hide a discovered link: `{"key": "cable:…", "label": "…"}`, the link's id from the map |
 | `DELETE` | `/api/topology/hidden-links?key=…` | Show a hidden link again |
-| `PUT` | `/api/topology/layout` | Save card positions (`positions: {id: {x, y}}`), link attachment sides (`anchors: {linkId: {sourceHandle, targetHandle}}`, `t`/`b`/`l`/`r`, or `null` for automatic) and link colours (`colors: {linkId: "#rrggbb" or null}`); merged into what's saved |
+| `PUT` | `/api/topology/layout` | Save card positions (`positions: {id: {x, y}}`), link attachment sides (`anchors: {linkId: {sourceHandle, targetHandle}}`, `t`/`b`/`l`/`r`, or `null` for automatic) and link colors (`colors: {linkId: "#rrggbb" or null}`); merged into what's saved |
 | `POST` | `/api/topology/layout/reset` | Forget the arrangement of the given cards (`keys`) and links (`edges`) |

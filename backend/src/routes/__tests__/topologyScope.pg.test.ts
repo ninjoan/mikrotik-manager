@@ -1,7 +1,7 @@
 /**
  * A site-scoped account sees and changes only its own part of the map, and only
  * the neighbours its own devices heard, against a real Postgres (P1-7). Before,
- * the discovered list was fleet-wide, and the map's saved arrangement, colours
+ * the discovered list was fleet-wide, and the map's saved arrangement, colors
  * and hidden links (which name devices and ports) were shared with every site.
  *
  * Runs when PG_E2E_URL names a test database (CI and the preflight start one).
@@ -125,6 +125,34 @@ suite('the map and discovered neighbours stay in their sites', () => {
     expect(res.body.find((r: { identity: string }) => r.identity === 'secret-switch-in-B').duplicate_of_device_id).toBe(id.devB);
   });
 
+  it('discovered: the same private address behind two jump hosts is two devices (#640)', async () => {
+    currentUser = fleetAdmin();
+    const c = await one(`INSERT INTO sites (name) VALUES ('C') RETURNING id`);
+    const d = await one(`INSERT INTO sites (name) VALUES ('D') RETURNING id`);
+    const jump = (name: string, site: number) => one(
+      `INSERT INTO jump_hosts (name, site_id, host, username) VALUES ($1, $2, '203.0.113.9', 'jump') RETURNING id`, [name, site]);
+    const jC = await jump('jump-C', c);
+    const jD = await jump('jump-D', d);
+    const device = (n: string, site: number, ip: string, via: number) => one(
+      `INSERT INTO devices (name, ip_address, api_username, api_password_encrypted, device_type, site_id, status, jump_host_id)
+       VALUES ($1, $2, 'u', 'x', 'switch', $3, 'online', $4) RETURNING id`, [n, ip, site, via]);
+    const cRouter = await device('router-C', c, '172.16.1.1', jC);
+    const cSwitch = await device('switch-C', c, '172.16.1.2', jC);
+    const dRouter = await device('router-D', d, '172.16.1.1', jD);
+    const heard = (from: number, identity: string, address: string) => db.query(
+      `INSERT INTO topology_links (from_device_id, from_interface, neighbor_identity, neighbor_address, neighbor_platform)
+       VALUES ($1, 'ether2', $2, $3, 'MikroTik')`, [from, identity, address]);
+    // C hears its own switch; D hears a new switch at the same address.
+    await heard(cRouter, 'switch-C', '172.16.1.2');
+    await heard(dRouter, 'switch-D', '172.16.1.2');
+
+    const res = await request(app).get('/api/devices/discovered');
+    const at = res.body.filter((r: { address: string }) => r.address === '172.16.1.2');
+    expect(at.map((r: { identity: string }) => r.identity).sort()).toEqual(['switch-C', 'switch-D']);
+    expect(at.find((r: { identity: string }) => r.identity === 'switch-C').duplicate_of_device_id).toBe(cSwitch);
+    expect(at.find((r: { identity: string }) => r.identity === 'switch-D').duplicate_of_device_id).toBeNull();
+  });
+
   it("topology: A's saved map holds nothing that names B", async () => {
     const res = await request(app).get('/api/topology');
     expect(res.status).toBe(200);
@@ -156,7 +184,7 @@ suite('the map and discovered neighbours stay in their sites', () => {
     expect(Object.keys(res.body.layout.positions).sort()).toEqual([String(id.devA), String(id.devB)].sort());
   });
 
-  it("topology: A can't rearrange, colour, hide or show B's part of the map", async () => {
+  it("topology: A can't rearrange, color, hide or show B's part of the map", async () => {
     const posB = await request(app).put('/api/topology/layout').send({ positions: { [String(id.devB)]: { x: 9, y: 9 } } });
     expect(posB.status).toBe(403);
     const colB = await request(app).put('/api/topology/layout').send({ colors: { [keys.cableAB]: '#123456' } });
@@ -197,6 +225,15 @@ suite('the map and discovered neighbours stay in their sites', () => {
   it('topology: A still arranges its own part', async () => {
     const pos = await request(app).put('/api/topology/layout').send({ positions: { [String(id.devA)]: { x: 5, y: 5 } }, colors: { [keys.cableA]: '#abcdef' } });
     expect(pos.status).toBe(200);
+    // A VLAN chip's id carries the VLAN's name, spaces and all (#644).
+    const chip = `clients-${id.devA}:vlan:VLAN 10 · guests`;
+    const chipPos = await request(app).put('/api/topology/layout').send({ positions: { [chip]: { x: 0, y: 150 }, [`clients-${id.devA}:vlan:${'x'.repeat(220)}`]: { x: 1, y: 1 } } });
+    expect(chipPos.status).toBe(200);
+    expect((await db.query(`SELECT 1 FROM topology_positions WHERE node_key = $1`, [chip])).length).toBe(1);
+    expect((await request(app).put('/api/topology/layout').send({ positions: { [`clients-${id.devB}:vlan:VLAN 10`]: { x: 0, y: 150 } } })).status).toBe(403);
+    // A chip's or client's place by its device (#644) is checked as that device's.
+    expect((await request(app).put('/api/topology/layout').send({ positions: { [`crel-${chip}`]: { x: 0, y: 150 } } })).status).toBe(200);
+    expect((await request(app).put('/api/topology/layout').send({ positions: { [`crel-clients-${id.devB}`]: { x: 0, y: 150 } } })).status).toBe(403);
     const hide = await request(app).post('/api/topology/hidden-links').send({ key: `cable:${id.devA}@ether3|${id.devA2}@ether3` });
     expect(hide.status).toBe(200);
     const show = await request(app).delete('/api/topology/hidden-links').query({ key: `cable:${id.devA}@ether3|${id.devA2}@ether3` });

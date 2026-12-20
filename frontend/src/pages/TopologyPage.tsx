@@ -1,11 +1,19 @@
+import { usePrinting, PRINT_PAGE_PX } from '../hooks/usePrinting';
+import { flushSync } from 'react-dom';
+
+/** The map's height on paper, in CSS pixels: most of an A4 or Letter page. */
+const PRINT_MAP_HEIGHT = 860;
 import { useCanWrite } from '../hooks/useCanWrite';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams, Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ReactFlow,
+  getViewportForBounds,
+  type Viewport,
   MiniMap,
   Controls,
+  ControlButton,
   Background,
   useNodesState,
   useEdgesState,
@@ -17,18 +25,19 @@ import {
   ConnectionMode,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { RefreshCw, GitBranch, Link2, Link2Off, AlertCircle, Plus, Users, ChevronUp, RotateCcw, Crosshair, Building2, Download, Monitor, Workflow } from 'lucide-react';
+import { RefreshCw, GitBranch, Link2, Link2Off, AlertCircle, Plus, Users, ChevronUp, ChevronDown, RotateCcw, Crosshair, Building2, Download, Monitor, Workflow, Lock, LockOpen } from 'lucide-react';
 import { topologyApi, sitesApi, devicesApi } from '../services/api';
 import { useSiteStore } from '../store/siteStore';
 import { nodesWithinHops } from '../utils/topologyFocus';
 import type { TopologyDevice, TopologyNode, HandLinkEnd } from '../types';
 import clsx from 'clsx';
 import { useThemeStore } from '../store/themeStore';
-import { buildTopologyGraph, endFor, type GraphEdge, type LayoutDirection, type StpUpstream } from '../utils/topologyGraph';
+import { buildTopologyGraph, clientOffsetKey, endFor, type GraphEdge, type GraphNode as GraphNodeT, type LayoutDirection, type StpUpstream } from '../utils/topologyGraph';
 import type { BridgeInfo } from '../utils/stpRoot';
 import { spreadCurveEnds, type Rect, type Side } from '../utils/topologyGeometry';
 import { downloadTopology, exportFileName, type ExportFormat } from '../utils/topologyExport';
 import { portLabel, PORT_LABELS, type PortLabels } from '../utils/portLabel';
+import { isTunnelLink } from '../utils/topologyPorts';
 import { placeNew, makeRoom, estimatedSize } from '../utils/topologyPlace';
 import { nodeTypes, statusColor, ViewOnlyContext } from '../components/topology/nodes';
 import { useAuthStore } from '../store/authStore';
@@ -40,12 +49,17 @@ import HiddenLinksTable from '../components/topology/HiddenLinksTable';
 import SpanningTreeCard from '../components/topology/SpanningTreeCard';
 import NeighbourEditor from '../components/topology/NeighbourEditor';
 import DisplaySettings from '../components/topology/DisplaySettings';
+import { QuickMaintenanceControl } from '../components/layout/QuickMaintenance';
 
 const edgeTypes = { topo: TopoEdge };
 const SHOW_CLIENTS_KEY = 'topology.showClients';
+/** Expanding every client chip asks first above this many clients (#644). */
+const EXPAND_ALL_ASK = 300;
+const SHOW_TUNNELS_KEY = 'topology.showTunnels';
 const BY_VLAN_KEY = 'topology.clientsByVlan';
 const LINKS_KEY = 'topology.links';
 const CARDS_KEY = 'topology.cards';
+const LOCKED_KEY = 'topology.locked';
 const PORTS_KEY = 'topology.ports';
 const DIRECTION_KEY = 'topology.direction';
 const NEIGHBOURS_KEY = 'topology.neighbours';
@@ -57,10 +71,10 @@ const LARGE_MAP = 40;
 
 type Anchors = Record<string, { sourceHandle: Side | null; targetHandle: Side | null }>;
 
-/** React Flow edge for a graph edge: the colour says what kind of link it is. */
+/** React Flow edge for a graph edge: the color says what kind of link it is. */
 function toFlowEdge(e: GraphEdge, anchors: Anchors, colors: Record<string, string>, onDelete: (e: GraphEdge) => void, canWrite: boolean, curved: boolean, ports: PortLabels): Edge {
   const sides = anchors[e.id];
-  // A colour chosen for this link (#260) wins over the one its kind gives it,
+  // A color chosen for this link (#260) wins over the one its kind gives it,
   // but not over down or blocked: those stay red until the link is healthy (#403).
   const custom = colors[e.id] && !e.down && e.role !== 'blocked' ? { stroke: colors[e.id] } : {};
   const data: TopoEdgeData = { label: e.label, parallel: e.parallel, sourceSide: sides?.sourceHandle ?? null, targetSide: sides?.targetHandle ?? null, curved, folded: e.folded };
@@ -69,6 +83,14 @@ function toFlowEdge(e: GraphEdge, anchors: Anchors, colors: Record<string, strin
       id: e.id, source: e.source, target: e.target, type: 'topo',
       data: { ...data, hand: true, onDelete: canWrite && e.deleteId != null ? () => onDelete(e) : undefined },
       style: { stroke: '#8b5cf6', strokeWidth: 2, strokeDasharray: '6,3', ...custom },
+    };
+  }
+  // A gateway's WAN, up to the internet: sky blue, red and dashed while every WAN is down.
+  if (e.kind === 'internet') {
+    return {
+      id: e.id, source: e.source, target: e.target, type: 'topo',
+      data: { ...data, label: e.down ? `${e.label ? `${e.label} ` : ''}[down]` : e.label, fullLabel: e.label ? `WAN: ${e.label}` : 'WAN' },
+      style: e.down ? { stroke: '#ef4444', strokeWidth: 2, strokeDasharray: '6,3' } : { stroke: '#0ea5e9', strokeWidth: 2, ...custom },
     };
   }
   if (e.kind === 'client') {
@@ -92,7 +114,9 @@ function toFlowEdge(e: GraphEdge, anchors: Anchors, colors: Record<string, strin
       label: shown ? `${shown}${blocked}` : (blocked ? blocked.trim().slice(1, -1) : undefined),
       fullLabel: e.label ? `${e.label}${blocked}${e.ospf ? ` (${e.ospf})` : ''}` : undefined,
     },
-    className: 'topology-edge',
+    // A root cable flows from the root port up to its designated bridge,
+    // whichever end discovery happened to report first.
+    className: e.rootPortAt === 'target' ? 'topology-edge flow-reverse' : 'topology-edge',
     style: { strokeWidth: 2, ...look, ...tunnel, ...custom },
     animated: e.role === 'root',
   };
@@ -111,6 +135,15 @@ export default function TopologyPage() {
     try { return localStorage.getItem(SHOW_CLIENTS_KEY) === '1'; } catch { return false; }
   });
   const showClients = showClientsChosen && !viewOnly;
+  // Tunnel links (#627), on unless turned off in this browser.
+  const [showTunnels, setShowTunnels] = useState(() => {
+    try { return localStorage.getItem(SHOW_TUNNELS_KEY) !== '0'; } catch { return true; }
+  });
+  const toggleTunnels = () => {
+    const next = !showTunnels;
+    setShowTunnels(next);
+    try { localStorage.setItem(SHOW_TUNNELS_KEY, next ? '1' : '0'); } catch { /* private mode */ }
+  };
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   // Open client chips into one chip per VLAN first (#296), remembered in this browser.
   const [byVlan, setByVlan] = useState(() => { try { return localStorage.getItem(BY_VLAN_KEY) === '1'; } catch { return false; } });
@@ -124,6 +157,15 @@ export default function TopologyPage() {
   const chooseLinks = (value: string) => {
     setCurved(value === 'curved');
     try { localStorage.setItem(LINKS_KEY, value); } catch { /* private mode */ }
+  };
+  // Locked: nothing on the map moves, so scrolling the page past it or a stray
+  // drag can't zoom or shift it. Clicks still open things, and the zoom and
+  // fit buttons still work. Remembered in this browser.
+  const [locked, setLocked] = useState(() => { try { return localStorage.getItem(LOCKED_KEY) === '1'; } catch { return false; } });
+  const toggleLocked = () => {
+    const next = !locked;
+    setLocked(next);
+    try { localStorage.setItem(LOCKED_KEY, next ? '1' : '0'); } catch { /* private mode */ }
   };
   // Detailed cards, or compact icon tiles (#367), remembered in this browser.
   const [compact, setCompact] = useState(() => { try { return localStorage.getItem(CARDS_KEY) === 'compact'; } catch { return false; } });
@@ -151,9 +193,32 @@ export default function TopologyPage() {
   const [linkError, setLinkError] = useState('');
   const [menu, setMenu] = useState<{ x: number; y: number; edgeId: string } | null>(null);
   const [anchorEdits, setAnchorEdits] = useState<Anchors>({});
+  /** Client chip and card offsets saved since the map was fetched, so a chip reopened at once has them (#644). */
+  const [offsetEdits, setOffsetEdits] = useState<Record<string, { x: number; y: number }>>({});
   const rf = useRef<ReactFlowInstance | null>(null);
   // Export the map as an image (#367).
   const mapRef = useRef<HTMLDivElement>(null);
+  // Printed (#630), the whole map is fitted to the paper: settled in
+  // beforeprint, since nothing runs while the browser lays the page out, and
+  // put back as it was afterwards.
+  const { printing } = usePrinting();
+  const screenViewport = useRef<Viewport | null>(null);
+  useEffect(() => {
+    const before = () => {
+      const inst = rf.current;
+      if (!inst) return;
+      screenViewport.current = inst.getViewport();
+      const bounds = inst.getNodesBounds(inst.getNodes());
+      flushSync(() => inst.setViewport(getViewportForBounds(bounds, PRINT_PAGE_PX, PRINT_MAP_HEIGHT, 0.05, 1.5, 0.04)));
+    };
+    const after = () => {
+      if (screenViewport.current) rf.current?.setViewport(screenViewport.current);
+      screenViewport.current = null;
+    };
+    window.addEventListener('beforeprint', before);
+    window.addEventListener('afterprint', after);
+    return () => { window.removeEventListener('beforeprint', before); window.removeEventListener('afterprint', after); };
+  }, []);
   const [exportOpen, setExportOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState('');
@@ -173,6 +238,8 @@ export default function TopologyPage() {
   };
   /** Client cards moved by hand; others follow their chip and aren't saved. */
   const movedClients = useRef(new Set<string>());
+  /** Client chips and cards whose place saved the old way, on the map, was removed (#644). */
+  const forgotten = useRef(new Set<string>());
 
   // One device's view (#305): ?device=ID, that device and what's within ?hops= of it.
   const [params, setParams] = useSearchParams();
@@ -208,7 +275,7 @@ export default function TopologyPage() {
   const invalidate = useCallback(() => { void queryClient.invalidateQueries({ queryKey: ['topology'] }); }, [queryClient]);
 
   const anchors: Anchors = useMemo(() => ({ ...(data?.layout?.anchors ?? {}), ...anchorEdits }), [data, anchorEdits]);
-  // Link colours (#260): saved ones, with edits made since the last load on top.
+  // Link colors (#260): saved ones, with edits made since the last load on top.
   const [colorEdits, setColorEdits] = useState<Record<string, string | null>>({});
   const colors = useMemo(() => {
     const merged: Record<string, string | null> = { ...(data?.layout?.colors ?? {}), ...colorEdits };
@@ -243,7 +310,10 @@ export default function TopologyPage() {
     return buildTopologyGraph({
       devices: (data.devices as TopologyDevice[]) || [],
       externalNodes: data.externalNodes || [],
-      links: data.links || [],
+      internet: data.internet ?? [],
+      snmp: data.snmp ?? [],
+      unifiLinks: data.unifiLinks ?? [],
+      links: showTunnels ? data.links || [] : (data.links || []).filter((l) => !isTunnelLink(l)),
       bridges: (data.bridges as BridgeInfo[]) || [],
       upstreams: (data.upstreams as StpUpstream[]) || [],
       stpDomains: data.stpDomains ?? [],
@@ -253,13 +323,13 @@ export default function TopologyPage() {
       clients: showClients ? data.clients ?? [] : null,
       expandedClients: expanded,
       groupClientsByVlan: byVlan,
-      saved: data.layout?.positions ?? {},
+      saved: { ...(data.layout?.positions ?? {}), ...offsetEdits },
       hidden: new Set((data.hiddenLinks ?? []).map((h) => h.key)),
       neighbourOverrides: data.neighbourOverrides ?? {},
       direction,
       networkGearOnly: gearOnly,
     });
-  }, [data, showClients, expanded, byVlan, direction, gearOnly]);
+  }, [data, showClients, showTunnels, expanded, byVlan, direction, gearOnly, offsetEdits]);
 
   // The device's view keeps what's within `hops` of it (#305).
   const view = useMemo(() => {
@@ -281,6 +351,11 @@ export default function TopologyPage() {
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const nodesRef = useRef<Node[]>([]);
   useEffect(() => { nodesRef.current = nodes; }, [nodes]);
+  /** What each card hangs from, for saving a client's place by its chip (#644). */
+  const parentOfRef = useRef(new Map<string, string>());
+  useEffect(() => {
+    parentOfRef.current = new Map((view?.nodes ?? []).filter((n) => n.parent).map((n) => [n.id, n.parent!]));
+  }, [view]);
 
   // Cards already on screen keep where they are, whatever changed: a new link,
   // a new node or a refresh must not rearrange the map. Only new cards take the
@@ -306,7 +381,31 @@ export default function TopologyPage() {
           const size = n.measured?.width && n.measured?.height ? { w: n.measured.width, h: n.measured.height } : estimatedSize(n.type ?? '');
           return [n.id, { ...n.position, ...size }];
         }));
-        return makeRoom(added.map((n) => ({ ...position(n.id), ...estimatedSize(n.kind) })), existing, keep);
+        // Room is made for each opened chip's cards in turn (#644): several
+        // opened at once, all over the map, would otherwise be one band as
+        // wide as the map, and every card in it moved aside.
+        const groups = new Map<string, GraphNodeT[]>();
+        for (const n of added) {
+          let top = n.id;
+          for (let p = n.parent, i = 0; p && !here.has(p) && i < 64; p = byId.get(p)?.parent, i++) top = p;
+          const anchor = byId.get(top)?.parent ?? top;
+          if (!groups.has(anchor)) groups.set(anchor, []);
+          groups.get(anchor)!.push(n);
+        }
+        const total = new Map<string, { x: number; y: number }>();
+        for (const group of groups.values()) {
+          const placedHere = group.map((n) => [n.id, { ...position(n.id), ...estimatedSize(n.kind) }] as const);
+          const moves = makeRoom(placedHere.map(([, r]) => r), existing, keep);
+          for (const [id, m] of moves) {
+            const t = total.get(id) ?? { x: 0, y: 0 };
+            total.set(id, { x: t.x + m.x, y: t.y + m.y });
+            const r = existing.get(id);
+            if (r) existing.set(id, { ...r, x: r.x + m.x, y: r.y + m.y });
+          }
+          // Cards placed for this chip are in the way of the next one's.
+          for (const [id, r] of placedHere) existing.set(id, r);
+        }
+        return total;
       })();
       return view.nodes.map((n) => {
         const at = position(n.id);
@@ -354,17 +453,74 @@ export default function TopologyPage() {
   const saveArrangement = useCallback(async () => {
     if (!canWrite) return;
     const positions: Record<string, { x: number; y: number }> = {};
+    const at = new Map(nodesRef.current.map((n) => [n.id, n.position]));
+    const oldClientKeys: string[] = [];
     for (const n of nodesRef.current) {
-      if (n.type === 'client' && !movedClients.current.has(n.id)) continue;
       // Hosts in an opened chip follow the chip (#367); their places aren't kept.
       if ((n.data as { inChip?: boolean }).inChip) continue;
+      if (n.type === 'client' || n.type === 'clientGroup') {
+        if (n.type === 'client' && !movedClients.current.has(n.id)) continue;
+        // Kept as an offset from what it hangs from (#644), so it stays with its device.
+        const from = at.get(parentOfRef.current.get(n.id) ?? '');
+        if (!from) continue;
+        positions[clientOffsetKey(n.id)] = { x: Math.round(n.position.x - from.x), y: Math.round(n.position.y - from.y) };
+        if (!forgotten.current.has(n.id)) oldClientKeys.push(n.id);
+        continue;
+      }
       positions[n.id] = { x: Math.round(n.position.x), y: Math.round(n.position.y) };
     }
+    const offsets = Object.entries(positions).filter(([k]) => k.startsWith('crel-'));
+    if (offsets.length) setOffsetEdits((o) => ({ ...o, ...Object.fromEntries(offsets) }));
     await topologyApi.saveLayout({ positions }).catch(() => { /* the map still works; it just isn't saved */ });
+    // A place saved the old way, on the map rather than by the chip, goes.
+    if (oldClientKeys.length) {
+      await topologyApi.resetLayout(oldClientKeys, []).then(() => oldClientKeys.forEach((k) => forgotten.current.add(k))).catch(() => { /* tried again next save */ });
+    }
   }, [canWrite]);
+
+  // A device's or chip's open clients move with it when it's dragged (#644):
+  // left behind, they ended up far from it.
+  const followers = useRef(new Map<string, { from: { x: number; y: number }; lead: string }>());
+  const dragFrom = useRef(new Map<string, { x: number; y: number }>());
+  const onNodeDragStart = useCallback((_: unknown, _node: Node, dragged: Node[]) => {
+    const kids = new Map<string, string[]>();
+    for (const [id, p] of parentOfRef.current) {
+      if (!kids.has(p)) kids.set(p, []);
+      kids.get(p)!.push(id);
+    }
+    const byId = new Map(nodesRef.current.map((n) => [n.id, n]));
+    const follows = (n: Node | undefined) => !!n && (n.type === 'client' || n.type === 'clientGroup' || !!(n.data as { inChip?: boolean }).inChip);
+    const moving = new Set(dragged.map((d) => d.id));
+    followers.current = new Map();
+    dragFrom.current = new Map(dragged.map((d) => [d.id, { ...d.position }]));
+    for (const d of dragged) {
+      const roots = d.type === 'clientGroup' ? [d.id] : [`clients-${d.id}`, `hosts-${d.id}`].filter((id) => byId.has(id));
+      const stack = d.type === 'clientGroup' ? [...(kids.get(d.id) ?? [])] : roots;
+      while (stack.length) {
+        const id = stack.pop()!;
+        const n = byId.get(id);
+        if (!follows(n) || moving.has(id) || followers.current.has(id)) continue;
+        followers.current.set(id, { from: { ...n!.position }, lead: d.id });
+        stack.push(...(kids.get(id) ?? []));
+      }
+    }
+  }, []);
+  const onNodeDrag = useCallback((_: unknown, _node: Node, dragged: Node[]) => {
+    if (!followers.current.size) return;
+    const delta = new Map(dragged.map((d) => {
+      const from = dragFrom.current.get(d.id) ?? d.position;
+      return [d.id, { x: d.position.x - from.x, y: d.position.y - from.y }];
+    }));
+    setNodes((prev) => prev.map((n) => {
+      const f = followers.current.get(n.id);
+      const dd = f ? delta.get(f.lead) : undefined;
+      return f && dd ? { ...n, position: { x: f.from.x + dd.x, y: f.from.y + dd.y } } : n;
+    }));
+  }, [setNodes]);
 
   const onNodeDragStop = useCallback((_: unknown, _node: Node, moved: Node[]) => {
     for (const n of moved) if (n.type === 'client') movedClients.current.add(n.id);
+    followers.current = new Map();
     void saveArrangement();
   }, [saveArrangement]);
 
@@ -390,20 +546,26 @@ export default function TopologyPage() {
     void topologyApi.saveLayout({ anchors: { [edgeId]: source || target ? { sourceHandle: source, targetHandle: target } : null } });
   }, []);
 
+  /** The saved places of what's in view: each card, and each client chip's and card's offset (#644). */
+  const layoutKeysInView = () => nodesRef.current.flatMap((n) =>
+    (n.type === 'client' || n.type === 'clientGroup' ? [n.id, clientOffsetKey(n.id)] : [n.id]));
+
   // Arrange: the cards only. The sides links were told to attach at, and their
-  // colours, stay; Reset layout forgets those too.
+  // colors, stay; Reset layout forgets those too.
   const arrangeCards = useCallback(async () => {
     if (!window.confirm('Arrange the map automatically? Where cards were moved to is forgotten for everything in view, for everyone. The sides links attach to are kept.')) return;
-    await topologyApi.resetLayout(nodesRef.current.map((n) => n.id), []);
+    await topologyApi.resetLayout(layoutKeysInView(), []);
     movedClients.current.clear();
+    setOffsetEdits({});
     resetting.current = true;
     invalidate();
   }, [invalidate]);
 
   const resetLayout = useCallback(async () => {
     if (!window.confirm('Lay the map out automatically again? Where cards were moved to, and which sides links attach to, is forgotten for everything in view.')) return;
-    await topologyApi.resetLayout(nodesRef.current.map((n) => n.id), edges.map((e) => e.id));
+    await topologyApi.resetLayout(layoutKeysInView(), edges.map((e) => e.id));
     movedClients.current.clear();
+    setOffsetEdits({});
     setAnchorEdits(Object.fromEntries(edges.map((e) => [e.id, { sourceHandle: null, targetHandle: null }])));
     resetting.current = true;
     invalidate();
@@ -456,6 +618,16 @@ export default function TopologyPage() {
   const onNodeDoubleClick = useCallback((_: unknown, n: Node) => {
     if (viewOnly) return;
     if (n.type === 'device') navigate(`/devices/${n.id}`);
+    // An SNMP device (#607), or the internet above a gateway: its device page.
+    else if (n.type === 'internet') {
+      const { sourceId, unifiId } = n.data as { sourceId?: number; unifiId?: number };
+      navigate(unifiId ? `/unifi-devices/${unifiId}` : sourceId ? `/snmp-devices/${sourceId}` : '/devices?type=GW');
+    } else if (n.type === 'external' && (n.data as { snmp?: unknown }).snmp) {
+      // A UniFi device's page (1.2) has the most; one read only over SNMP, its SNMP page.
+      const { sourceId, unifiId } = (n.data as { snmp: { sourceId?: number; unifiId?: number } }).snmp;
+      if (unifiId) navigate(`/unifi-devices/${unifiId}`);
+      else if (sourceId) navigate(`/snmp-devices/${sourceId}`);
+    }
   }, [navigate, viewOnly]);
 
   const exportMap = async (format: ExportFormat) => {
@@ -477,6 +649,14 @@ export default function TopologyPage() {
     } finally {
       setExporting(false);
     }
+  };
+
+  // Every client chip open at once (#644).
+  const expandAll = () => {
+    const chips = graph?.clientChips ?? [];
+    const count = graph?.clientCount ?? 0;
+    if (count > EXPAND_ALL_ASK && !window.confirm(`Show all ${count} clients on the map? A map this full can be slow to move around.`)) return;
+    setExpanded(new Set(chips));
   };
 
   const toggleClients = () => {
@@ -532,8 +712,9 @@ export default function TopologyPage() {
     <div className="space-y-4">
       {/* Header */}
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <h1 className="text-xl font-bold text-gray-900 dark:text-white">Network Topology</h1>
-        <div className="flex flex-wrap items-center gap-3 flex-shrink-0">
+        <h1 className="text-xl font-bold text-gray-900 dark:text-white shrink-0 whitespace-nowrap">Network Topology</h1>
+        {/* Wraps onto a second line rather than running off the page. */}
+        <div className="flex flex-wrap items-center gap-3 min-w-0 sm:justify-end print:hidden">
           {!viewOnly && <button
             onClick={toggleClients}
             className={clsx('flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium border transition-colors',
@@ -543,10 +724,20 @@ export default function TopologyPage() {
           >
             <Users className="w-4 h-4" />{showClients ? 'Hide clients' : 'Show clients'}
           </button>}
+          <label className="flex items-center gap-1.5 text-sm text-gray-600 dark:text-slate-300"
+            title="Show tunnels between your devices (IPsec, WireGuard, EoIP, GRE), drawn dotted">
+            <input type="checkbox" checked={showTunnels} onChange={toggleTunnels} /> Tunnels
+          </label>
           {showClients && (
             <label className="flex items-center gap-1.5 text-sm text-gray-600 dark:text-slate-300" title="Open a device's clients into one group per VLAN first">
               <input type="checkbox" checked={byVlan} onChange={toggleByVlan} /> By VLAN
             </label>
+          )}
+          {showClients && !!graph?.clientChips?.length && graph.clientChips.some((c) => !expanded.has(c)) && (
+            <button className="text-sm text-sky-700 dark:text-sky-300 hover:underline flex items-center gap-1" onClick={expandAll}
+              title="Open every device's clients on the map">
+              <ChevronDown className="w-3.5 h-3.5" />Expand clients
+            </button>
           )}
           {showClients && expanded.size > 0 && (
             <button className="text-sm text-sky-700 dark:text-sky-300 hover:underline flex items-center gap-1" onClick={() => setExpanded(new Set())}>
@@ -576,11 +767,14 @@ export default function TopologyPage() {
             )}
           </div>
           {canWrite && <>
+            {/* Before a reboot or a change, where people are looking (D589). */}
+            <QuickMaintenanceControl menu />
             <button onClick={() => { void saveArrangement(); setEditing('new'); }} className="btn-secondary flex items-center gap-2" title="Add something the manager doesn't manage: ISP modem, server, unmanaged switch">
               <Plus className="w-4 h-4" />Add node
             </button>
             <button
-              onClick={() => setConnectMode((v) => !v)}
+              // Drawing a link needs dragging: starting it unlocks the map.
+              onClick={() => { if (!connectMode && locked) toggleLocked(); setConnectMode((v) => !v); }}
               className={clsx(
                 'flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium border transition-colors',
                 connectMode
@@ -675,7 +869,7 @@ export default function TopologyPage() {
           {exportError && (
             <div className="text-sm text-red-600 dark:text-red-400 flex items-center gap-2"><AlertCircle className="w-4 h-4" />{exportError}</div>
           )}
-          <div ref={mapRef} className="card overflow-hidden" style={{ height: 'max(520px, calc(100vh - 260px))' }}>
+          <div ref={mapRef} className="card overflow-hidden" style={{ height: printing ? PRINT_MAP_HEIGHT : 'max(520px, calc(100vh - 260px))' }}>
             <ViewOnlyContext.Provider value={viewOnly}>
             <CurveEndsContext.Provider value={curveSlots}>
               <ReactFlow
@@ -683,11 +877,20 @@ export default function TopologyPage() {
                 edges={shownEdges}
                 onNodesChange={onNodesChange}
                 onEdgesChange={onEdgesChange}
-                onConnect={connectMode && canWrite ? onConnect : undefined}
+                onConnect={connectMode && canWrite && !locked ? onConnect : undefined}
+                nodesConnectable={!locked}
                 connectionMode={ConnectionMode.Loose}
                 onEdgeClick={onEdgeClick}
+                onNodeDragStart={onNodeDragStart}
+                onNodeDrag={onNodeDrag}
                 onNodeDragStop={onNodeDragStop}
-                nodesDraggable={!viewOnly}
+                nodesDraggable={!viewOnly && !locked}
+                panOnDrag={!locked}
+                zoomOnScroll={!locked}
+                zoomOnPinch={!locked}
+                zoomOnDoubleClick={!locked}
+                // Locked, the wheel scrolls the page instead of being kept by the map.
+                preventScrolling={!locked}
                 onPaneClick={() => setMenu(null)}
                 onNodeClick={onNodeClick}
                 onNodeDoubleClick={onNodeDoubleClick}
@@ -704,14 +907,24 @@ export default function TopologyPage() {
                 className={clsx(
                   'topology-reactflow h-full min-h-[400px] bg-slate-50 dark:bg-slate-800',
                   theme === 'dark' && 'dark',
-                  connectMode && 'cursor-crosshair'
+                  connectMode && 'cursor-crosshair',
+                  locked && 'select-none'
                 )}
               >
-                <Controls className="topology-controls !shadow-md" />
+                <Controls className="topology-controls !shadow-md" showInteractive={false}>
+                  <ControlButton
+                    onClick={toggleLocked}
+                    title={locked ? 'Unlock the map' : 'Lock the map: no dragging or scroll zoom'}
+                    aria-label={locked ? 'Unlock the map' : 'Lock the map'}
+                    aria-pressed={locked}
+                  >
+                    {locked ? <Lock /> : <LockOpen />}
+                  </ControlButton>
+                </Controls>
                 <MiniMap
                   className="!shadow-md"
-                  pannable
-                  zoomable
+                  pannable={!locked}
+                  zoomable={!locked}
                   nodeColor={(n) => {
                     if (n.type === 'device') return statusColor[(n.data as unknown as TopologyDevice).status] || '#94a3b8';
                     if (n.type === 'manual') return '#8b5cf6';
@@ -739,8 +952,11 @@ export default function TopologyPage() {
             )}
             <div className="flex items-center gap-1.5"><div className="w-4 h-4 rounded border-dashed border border-gray-400" /><span>Seen by discovery, not managed</span></div>
             <div className="flex items-center gap-1.5"><div className="w-4 h-4 rounded border-dashed border border-violet-500" /><span>Your own node</span></div>
+            {graph?.edges.some((e) => e.kind === 'internet') && (
+              <div className="flex items-center gap-1.5"><div className="w-4 h-0.5 bg-sky-500" /><span>Gateway WAN to the internet</span></div>
+            )}
             {graph?.edges.some((e) => e.logical === 'tunnel') && (
-              <div className="flex items-center gap-1.5"><div style={{ width: 16, borderTop: '2px dotted #94a3b8' }} /><span>Tunnel (WireGuard, EoIP, GRE...)</span></div>
+              <div className="flex items-center gap-1.5"><div style={{ width: 16, borderTop: '2px dotted #94a3b8' }} /><span>Tunnel (IPsec, WireGuard, EoIP, GRE...)</span></div>
             )}
             {graph?.edges.some((e) => e.folded?.length) && (
               <div className="flex items-center gap-1.5"><span className="text-[9px] font-semibold px-1 rounded bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300">+3</span><span>Also heard on VLANs or VRRP (hover for the list)</span></div>
@@ -749,7 +965,9 @@ export default function TopologyPage() {
               <div className="flex items-center gap-1.5"><Monitor className="w-3.5 h-3.5 text-slate-500" /><span>Computers that send LLDP (click to show each)</span></div>
             )}
             {showClients && <div className="flex items-center gap-1.5"><Users className="w-3.5 h-3.5 text-sky-500" /><span>Clients (click to show each)</span></div>}
-            {!viewOnly && <span className="ml-auto text-gray-400">Drag cards to arrange the map (saved for everyone) · click a link to choose where it attaches · hover a device to light up its links</span>}
+            {!viewOnly && <span className="ml-auto text-gray-400">{locked
+              ? 'Map locked: unlock it with the lock at the bottom left to move or zoom · click a link to choose where it attaches · hover a device to light up its links'
+              : 'Drag cards to arrange the map (saved for everyone) · click a link to choose where it attaches · hover a device to light up its links'}</span>}
           </div>
         </>
       )}

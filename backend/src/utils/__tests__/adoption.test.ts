@@ -2,6 +2,7 @@ import { hostRole, tempAddressCandidates, jumpInterface, detectDeviceType, hasMa
 import {
   collectCandidates, needsJumpHost, pickTempAddress, validateTargetAddress,
   buildAdoptionOps, fetchAuthHeader, sameSubnet, FACTORY_ADDRESS,
+  newPasswordProblem, setPasswordOp,
   type NeighborRow,
 } from '../adoption';
 
@@ -293,7 +294,7 @@ describe('assessFactoryState', () => {
  * got wrong.
  */
 import {
-  validatePlan, buildPlanOps, planInterface, leasedAddress, judgeConflict, arpRowResolved,
+  validatePlan, buildPlanOps, planInterface, bridgeLists, leasedAddress, judgeConflict, arpRowResolved,
   type AddressPlan,
 } from '../adoption';
 
@@ -360,6 +361,17 @@ describe('buildPlanOps', () => {
     expect(ops[1].body?.interface).toBe('bridge-vlan100');
   });
 
+  it('puts a management VLAN in the bridge\'s interface lists, right after making it (#633)', () => {
+    const ops = buildPlanOps({ plan: { mode: 'static', address: '10.0.10.5', prefix: 24, gateway: '10.0.10.1', vlanId: 10 }, bridgeLists: ['LAN'] });
+    expect(ops.map((o) => o.path)).toEqual(['interface/vlan', 'interface/list/member', 'ip/address', 'ip/route']);
+    expect(ops[1]).toMatchObject({ method: 'put', body: { list: 'LAN', interface: 'bridge-vlan10' } });
+  });
+
+  it('adds no list membership without a VLAN', () => {
+    const ops = buildPlanOps({ plan: { mode: 'dhcp' }, bridgeLists: ['LAN'] });
+    expect(ops.some((o) => o.path === 'interface/list/member')).toBe(false);
+  });
+
   it('asks for a lease rather than an address in DHCP mode', () => {
     const ops = buildPlanOps({ plan: { mode: 'dhcp' } });
     expect(ops.map((o) => o.path)).toEqual(['ip/dhcp-client']);
@@ -382,6 +394,29 @@ describe('buildPlanOps', () => {
     for (const plan of plans) {
       expect(buildPlanOps({ plan }).some((o) => o.method === 'delete')).toBe(false);
     }
+  });
+});
+
+describe('bridgeLists', () => {
+  it('finds the lists the bridge is in, as on the factory config', () => {
+    expect(bridgeLists([
+      { list: 'LAN', interface: 'bridge', dynamic: 'false', disabled: 'false' },
+      { list: 'WAN', interface: 'ether1', dynamic: 'false', disabled: 'false' },
+    ])).toEqual(['LAN']);
+  });
+
+  it('skips disabled and dynamic rows, built-in lists and repeats', () => {
+    expect(bridgeLists([
+      { list: 'LAN', interface: 'bridge', disabled: 'true' },
+      { list: 'MGMT', interface: 'bridge', dynamic: 'true' },
+      { list: 'all', interface: 'bridge' },
+      { list: 'TRUSTED', interface: 'bridge' },
+      { list: 'TRUSTED', interface: 'bridge' },
+    ])).toEqual(['TRUSTED']);
+  });
+
+  it('is empty on a device with no lists, such as a switch without the router config', () => {
+    expect(bridgeLists([])).toEqual([]);
   });
 });
 
@@ -488,5 +523,26 @@ describe('C9 adoption edge cases', () => {
   it('matches the target by MAC', () => {
     expect(hasMac([{ 'mac-address': 'd4:01:c3:00:00:01' }], 'D4:01:C3:00:00:01')).toBe(true);
     expect(hasMac([{ 'mac-address': 'D4:01:C3:00:00:02' }], 'D4:01:C3:00:00:01')).toBe(false);
+  });
+});
+
+describe('a device with no password (#648)', () => {
+  it('asks for a new password of at least 8 characters', () => {
+    expect(newPasswordProblem(undefined)).toMatch(/needs a new password/);
+    expect(newPasswordProblem('')).toMatch(/needs a new password/);
+    expect(newPasswordProblem('1234567')).toMatch(/at least 8/);
+    expect(newPasswordProblem('12345678')).toBeNull();
+  });
+
+  it('sets it on the login user with one REST call', () => {
+    expect(setPasswordOp('admin', 'n3w-pass!')).toEqual({
+      method: 'post', path: 'user/set', body: { numbers: 'admin', password: 'n3w-pass!' },
+      describe: 'set a password for admin',
+    });
+  });
+
+  it('logs in with an empty password as user and colon', () => {
+    // "admin:" is how Basic auth spells an empty password.
+    expect(fetchAuthHeader('admin', '')).toContain(`Basic ${Buffer.from('admin:').toString('base64')},`);
   });
 });

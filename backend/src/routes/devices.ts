@@ -1,10 +1,13 @@
 import { PartialApplyError, isPartialApply, stepFailure } from '../services/changeGuard/partialApply';
 import { resolveAuth } from '../services/sshExec';
+import { sshKeyFromBody } from '../utils/sshKeyInput';
 import { readSshInfo, refreshOverSsh, promoteToApi, type SshOnlyDevice } from '../services/sshOnly';
 import { checkApi, recordApiCheck } from '../services/apiCheck';
 import { describeSshFailure } from '../utils/sshOnly';
 import net from 'net';
 import { Router, Request, Response } from 'express';
+import { parseRevertAt, readPortState, armPortRevert } from '../services/TimedChangeService';
+import type { PortVlanState } from '../utils/timedPortRevert';
 import { deviceSiteAccess, deviceIdParam, devicesDenied, roleOnDevice, roleAtLeast, strictId, writableSiteIds } from '../utils/siteAccess';
 import { bulkUpdateCredentials } from '../services/bulkCredentials';
 import { changeDevicePasswords } from '../services/devicePassword';
@@ -37,6 +40,8 @@ import { withSafeApply, probeCapability, probeUndoCapability, GuardRequiredError
 import { captureSnapshot, resolveManagementPath, managerIpFromConntrack, type DeviceSnapshot } from '../services/changeGuard/pathModel';
 import { readApiConnections } from '../services/changeGuard/targetedReads';
 import { planPreset, topAnchor, bfDefaults, QUICK_PRESETS, type QuickOptions, type QuickPreset, type IfaceRef } from '../utils/firewallPresets';
+import { parseBulkRequest, planBulk } from '../utils/firewallBulk';
+import { portTagChange } from '../utils/portTags';
 import { managerAddressFromActive } from '../utils/logNoise';
 import { messagesFrom, SMS_ID } from '../utils/lteSms';
 import { readRules, analyseRules, routesByTable, parseRuleInput } from '../utils/routingRules';
@@ -69,10 +74,12 @@ import { buildSegments, summarise, summariseBands } from '../utils/lteDwell';
 import { siteScopeDevices, siteScopeByDevice, siteList, andSite } from '../utils/siteScope';
 import { activeSite, targetSite } from '../middleware/site';
 import { resolveSiteChoice } from '../services/deviceSite';
+import { removeDevice, RemoteSiteHubError } from '../services/deviceRemoval';
 import { romonSettingFor, romonChecks, romonSetParams } from '../services/romon';
 import { updateChecks, cveChecks, markAndScore, type PostureCheck } from '../utils/postureScore';
 import { cveMatchesByDevice } from '../services/cveFeed';
 import { missingIpv6InputFirewall } from '../utils/ipv6InputFirewall';
+import { siteSnmpDevices, isGatewayNeighbour } from '../services/topology/siteGateway';
 
 /** Postgres interval text to milliseconds, for the few windows we offer. */
 function intervalToMs(interval: string): number {
@@ -99,7 +106,9 @@ import { switchVlanEntry, switchPortVlan, validPortName } from '../utils/switchV
 import { ipAddressEdit, hostAddressProblem } from '../utils/ipAddressEdit';
 import { routeInputProblem, ipv6RouteInputProblem } from '../utils/routeInput';
 import { buildFilterRule, filterFieldsProblem, type FilterFields } from '../utils/routeFilterRule';
-import { parseBgpConnection } from '../utils/bgpConnection';
+import { parseBgpConnection, parseBgpInstance, parseOspfInstance } from '../utils/bgpConnection';
+import { parseBfdConfig } from '../utils/bfdConfig';
+import { parseOspfArea, parseOspfRange, areaParams, areaUnset, rangeParams } from '../utils/ospfArea';
 import { parseBridgeCreate, parseBridgeUpdate, parseBridgePortUpdate, bridgeMtuProblem } from '../utils/bridgeEdit';
 import { parseDot1xServer, parseDot1xClient, parseRadius } from '../utils/dot1xEdit';
 import { isItemId } from '../utils/userManager';
@@ -161,7 +170,9 @@ router.get('/', async (req, res) => {
             routerboard_upgrade_available, upgrade_firmware_version,
             location_address, location_lat::float8 AS location_lat, location_lng::float8 AS location_lng,
             -- The sidebar shows User Manager only where a device runs it.
-            rack_name, rack_slot, wifi_role, user_manager, created_at
+            rack_name, rack_slot, wifi_role, user_manager, created_at,
+            -- Which SSH key it was given (#562), not the key.
+            ssh_key_fingerprint
      FROM devices ${where} ORDER BY name ASC`
   );
 
@@ -170,7 +181,8 @@ router.get('/', async (req, res) => {
   // the device payload query never names a credential column.
   const loginRows = await query<{ id: number; has_password: boolean; has_ssh_key: boolean }>(
     `SELECT id, (COALESCE(api_password_encrypted, '') <> '') AS has_password,
-            EXISTS (SELECT 1 FROM device_ssh_keys k WHERE k.device_id = devices.id AND k.status = 'verified') AS has_ssh_key
+            (ssh_private_key_encrypted IS NOT NULL
+             OR EXISTS (SELECT 1 FROM device_ssh_keys k WHERE k.device_id = devices.id AND k.status = 'verified')) AS has_ssh_key
      FROM devices ${where}`
   );
   const loginById = new Map(loginRows.map((r) => [r.id, r]));
@@ -297,11 +309,14 @@ router.get('/discovered', async (req, res) => {
     neighbor_platform: string | null;
     discovered_at: string;
     seen_by: string;
+    heard_site: number | null;
+    heard_route: number | null;
   }>(`
     SELECT tl.neighbor_identity,
            COALESCE(NULLIF(tl.neighbor_address, ''), c.ip_address) AS neighbor_address,
            tl.neighbor_mac,
-           tl.neighbor_platform, tl.discovered_at, d.name AS seen_by
+           tl.neighbor_platform, tl.discovered_at, d.name AS seen_by,
+           d.site_id AS heard_site, d.jump_host_id AS heard_route
     FROM topology_links tl
     JOIN devices d ON d.id = tl.from_device_id
     LEFT JOIN clients c ON LOWER(c.mac_address) = LOWER(tl.neighbor_mac)
@@ -326,20 +341,35 @@ router.get('/discovered', async (req, res) => {
          JOIN devices d ON d.id = i.device_id
         WHERE i.mac_address IS NOT NULL AND i.mac_address <> ''`
     ),
-    query<{ id: number; name: string; site_id: number | null; ip_address: string }>(
-      `SELECT id, name, site_id, ip_address FROM devices WHERE ip_address IS NOT NULL AND ip_address <> ''`
+    query<{ id: number; name: string; site_id: number | null; ip_address: string; jump_host_id: number | null }>(
+      `SELECT id, name, site_id, ip_address, jump_host_id FROM devices WHERE ip_address IS NOT NULL AND ip_address <> ''`
     ),
-    query<{ id: number; name: string; site_id: number | null }>(
-      `SELECT id, name, site_id FROM devices WHERE name IS NOT NULL AND name <> ''`
+    query<{ id: number; name: string; site_id: number | null; jump_host_id: number | null }>(
+      `SELECT id, name, site_id, jump_host_id FROM devices WHERE name IS NOT NULL AND name <> ''`
     ),
   ]);
-  type Managed = { id: number; name: string; site_id: number | null };
+  type Managed = { id: number; name: string; site_id: number | null; route?: number | null };
+  // A MAC is the device's own anywhere. An address or a name isn't (#640): sites
+  // behind their own jump hosts reuse the same private addressing, and a
+  // neighbour only matches a managed device with its address or name when that
+  // device is in the same site, or reached the same way (the same jump host,
+  // or both directly), where the address can only be the same device.
   const macToDevice = new Map<string, Managed>();
   for (const r of managedByMac) macToDevice.set(r.mac, { id: r.device_id, name: r.device_name, site_id: r.site_id });
-  const ipToDevice = new Map<string, Managed>();
-  for (const r of managedByIp) ipToDevice.set(r.ip_address, { id: r.id, name: r.name, site_id: r.site_id });
-  const nameToDevice = new Map<string, Managed>();
-  for (const r of managedByName) nameToDevice.set(r.name.toLowerCase(), { id: r.id, name: r.name, site_id: r.site_id });
+  const ipToDevices = new Map<string, Managed[]>();
+  for (const r of managedByIp) ipToDevices.set(r.ip_address, [...(ipToDevices.get(r.ip_address) ?? []), { id: r.id, name: r.name, site_id: r.site_id, route: r.jump_host_id }]);
+  const nameToDevices = new Map<string, Managed[]>();
+  for (const r of managedByName) {
+    const k = r.name.toLowerCase();
+    nameToDevices.set(k, [...(nameToDevices.get(k) ?? []), { id: r.id, name: r.name, site_id: r.site_id, route: r.jump_host_id }]);
+  }
+  const sameNetwork = (heard: { heard_site: number | null; heard_route: number | null }) =>
+    (m: Managed) => (heard.heard_site !== null && m.site_id === heard.heard_site) || (m.route ?? null) === (heard.heard_route ?? null);
+  const nearest = (list: Managed[] | undefined, heard: { heard_site: number | null; heard_route: number | null }): Managed | null => {
+    const near = (list ?? []).filter(sameNetwork(heard));
+    // One in the same site first, else one reached the same way.
+    return near.find((m) => heard.heard_site !== null && m.site_id === heard.heard_site) ?? near[0] ?? null;
+  };
   // A neighbour already managed in a site this account can't see is left out,
   // rather than named: it can't be added here, and its name isn't ours to tell.
   const mySites = isSiteScoped(req.user) ? siteList(scope) ?? [] : null;
@@ -355,8 +385,11 @@ router.get('/discovered', async (req, res) => {
 
   for (const row of rows) {
     const mac      = (row.neighbor_mac  || '').toLowerCase();
-    const ip       = row.neighbor_address || '';
-    const identity = (row.neighbor_identity || '').toLowerCase();
+    // Addresses and names merge within the network they were heard in (#640):
+    // the same private address in two sites behind their own jump hosts is two devices.
+    const net      = `${row.heard_site ?? ''}/${row.heard_route ?? ''}`;
+    const ip       = row.neighbor_address ? `${net}|${row.neighbor_address}` : '';
+    const identity = row.neighbor_identity ? `${net}|${row.neighbor_identity.toLowerCase()}` : '';
 
     // Find whether any identifier matches something already in the map
     const existingKey =
@@ -383,14 +416,22 @@ router.get('/discovered', async (req, res) => {
     }
   }
 
+  // A neighbour already added over SNMP (a SwOS switch, say: no RouterOS API)
+  // is known too, by its address or system name, as the map matches it (#607).
+  const snmpDevices = await siteSnmpDevices(mySites).catch(() => []);
+  const snmpMatch = (r: { neighbor_address: string | null; neighbor_identity: string | null }) =>
+    snmpDevices.find((g) => isGatewayNeighbour(g, { address: r.neighbor_address, name: r.neighbor_identity })
+      || (!!r.neighbor_identity && !!g.name && g.name.toLowerCase() === r.neighbor_identity.toLowerCase())) ?? null;
+
   const results = Array.from(seen.values()).flatMap((r) => {
     const mac = (r.neighbor_mac || '').toLowerCase();
     const match =
       (mac && macToDevice.get(mac)) ||
-      (r.neighbor_address && ipToDevice.get(r.neighbor_address)) ||
-      (r.neighbor_identity && nameToDevice.get(r.neighbor_identity.toLowerCase())) ||
+      (r.neighbor_address && nearest(ipToDevices.get(r.neighbor_address), r)) ||
+      (r.neighbor_identity && nearest(nameToDevices.get(r.neighbor_identity.toLowerCase()), r)) ||
       null;
     if (outOfReach(match)) return [];
+    const snmp = match ? null : snmpMatch(r);
     return [{
       identity: r.neighbor_identity || '',
       address: r.neighbor_address || '',
@@ -400,6 +441,8 @@ router.get('/discovered', async (req, res) => {
       seen_by: r.seen_by_list.join(', '),
       duplicate_of_device_id: match ? match.id : null,
       duplicate_of_device_name: match ? match.name : null,
+      snmp_device_id: snmp ? snmp.sourceId : null,
+      snmp_device_name: snmp ? snmp.name : null,
     }];
   });
 
@@ -565,7 +608,7 @@ router.get('/bulk-add/jobs/:jobId', requireWrite, async (req, res) => {
 router.get('/:id', async (req, res) => {
   const device = await queryOne(
     `SELECT ${DEVICE_BASE_COLUMNS},
-            ssh_port, ssh_username, latest_ros_version, reported_update_channel,
+            ssh_port, ssh_username, ssh_key_fingerprint, latest_ros_version, reported_update_channel,
             firmware_update_available, routerboard_upgrade_available, upgrade_firmware_version,
             location_address,
             location_lat::float8 AS location_lat,
@@ -860,6 +903,12 @@ router.put('/:id', requireWrite, async (req, res) => {
     }
   }
 
+  // An SSH key the user brings (#562): pasted here, or the preset's. Checked
+  // before anything is saved. Unlike a password it can follow the device to a
+  // new address: a key login sends a signature for that session, not the key.
+  const sshKey = preset ? null : sshKeyFromBody(req.body);
+  if (sshKey && 'error' in sshKey) return res.status(400).json({ error: sshKey.error, field: 'ssh_private_key' });
+
   const encPass = api_password ? encrypt(api_password) : existing.api_password_encrypted;
   const encSshPass = ssh_password ? encrypt(ssh_password) : null;
   // Applying a preset replaces the SSH login wholesale, including clearing it
@@ -896,6 +945,16 @@ router.put('/:id', requireWrite, async (req, res) => {
      jump_host_id, clearSsh]
   );
 
+  if (preset) {
+    // A preset replaces the SSH login wholesale, its key included (or none).
+    await query(`UPDATE devices SET ssh_private_key_encrypted = $2, ssh_key_passphrase_encrypted = $3, ssh_key_fingerprint = $4 WHERE id = $1`,
+      [req.params.id, preset.ssh_key?.privateKey ?? null, preset.ssh_key?.passphrase ?? null, preset.ssh_key?.fingerprint ?? null]);
+  } else if (sshKey) {
+    const k = 'set' in sshKey ? sshKey.set : null;
+    await query(`UPDATE devices SET ssh_private_key_encrypted = $2, ssh_key_passphrase_encrypted = $3, ssh_key_fingerprint = $4 WHERE id = $1`,
+      [req.params.id, k?.privateKey ?? null, k?.passphrase ?? null, k?.fingerprint ?? null]);
+  }
+
   // Unlocking asks to follow the router's identity again — resync promptly
   // rather than leaving the old name showing until the next slow poll (up to
   // 5 minutes away).
@@ -912,8 +971,36 @@ router.put('/:id', requireWrite, async (req, res) => {
 
 // DELETE /api/devices/:id
 router.delete('/:id', requireWrite, async (req, res) => {
-  const result = await query(`DELETE FROM devices WHERE id = $1 RETURNING id`, [req.params.id]);
-  if (!result.length) return res.status(404).json({ error: 'Device not found' });
+  // A remote site's router, or a hub sites dial (#567), goes through the site's
+  // removal, which also takes its peer off the hub: deleted here, the peer
+  // would stay on the hub with nothing in the manager to remove it.
+  const site = await queryOne<{ id: number; name: string; hub_name: string }>(
+    `SELECT r.id, r.name, h.name AS hub_name FROM remote_sites r JOIN devices h ON h.id = r.hub_device_id WHERE r.device_id = $1`,
+    [req.params.id]);
+  if (site) {
+    return res.status(409).json({
+      error: `This device is the remote site ${site.name}. Remove the site instead (Devices → Remote sites), which also removes its peer on ${site.hub_name}.`,
+      code: 'remote_site_device', remote_site_id: site.id,
+    });
+  }
+  const hubOf = await queryOne<{ n: number }>(`SELECT COUNT(*)::int AS n FROM remote_sites WHERE hub_device_id = $1`, [req.params.id]);
+  if (hubOf?.n) {
+    return res.status(409).json({
+      error: `${hubOf.n === 1 ? '1 remote site connects' : `${hubOf.n} remote sites connect`} through this device. `
+        + 'Remove them first (Devices → Remote sites), so their peers come off it.',
+      code: 'remote_site_hub',
+    });
+  }
+  let removed: boolean;
+  try {
+    removed = await removeDevice(req.params.id);
+  } catch (err) {
+    // A remote site was connected through it since the check. Any other
+    // table's refusal is its own error, not this one.
+    if (err instanceof RemoteSiteHubError) return res.status(409).json({ error: err.message, code: 'remote_site_hub' });
+    throw err;
+  }
+  if (!removed) return res.status(404).json({ error: 'Device not found' });
   return res.json({ message: 'Device deleted' });
 });
 
@@ -1135,6 +1222,14 @@ router.put('/:id/ports/:name/vlan', requireWrite, async (req, res) => {
   }
   const member = await bondMemberHit(req.params.id, [req.params.name]);
   if (member) return res.status(400).json({ error: member });
+  // A timed change (#580): the switch changes the port back by itself at this time.
+  let revertAt: Date | null = null;
+  if (req.body.revert_at !== undefined && req.body.revert_at !== null && req.body.revert_at !== '') {
+    const parsed = parseRevertAt(req.body.revert_at);
+    if ('error' in parsed) return res.status(400).json({ error: parsed.error });
+    revertAt = parsed.at;
+  }
+  let before: PortVlanState | null = null;
   // Optional and explicit. Without it only the PVID and membership change and
   // frame admission is left alone, which is the pre-0.24.20 behaviour and what
   // an existing API caller expects.
@@ -1168,7 +1263,8 @@ router.put('/:id/ports/:name/vlan', requireWrite, async (req, res) => {
       },
     },
     async (c) => {
-      const { notRemoved } = await c.setPortVlanConfig(
+      if (revertAt) before = await readPortState(c, req.params.name);
+      const { notRemoved, mvrp } = await c.setPortVlanConfig(
         req.params.name,
         pvid ?? 1,
         tagged_vlans as number[],
@@ -1177,14 +1273,31 @@ router.put('/:id/ports/:name/vlan', requireWrite, async (req, res) => {
         replaceTagged,
         taggedOnly
       );
+      const base = mvrp ? 'VLAN configuration applied. The bridge runs MVRP, so its VLAN table was left to MVRP' : 'VLAN configuration applied';
       return {
         message: notRemoved.length
-          ? `VLAN configuration applied. Not removed: ${notRemoved.join(', ')} — they share a bridge VLAN row (a range) with VLANs this port keeps. Edit that row under VLANs to remove them.`
-          : 'VLAN configuration applied',
+          ? `${base}. Not removed: ${notRemoved.join(', ')} — they share a bridge VLAN row (a range) with VLANs this port keeps. Edit that row under VLANs to remove them.`
+          : base,
         not_removed: notRemoved,
+        ...(mvrp ? { mvrp: true } : {}),
       };
     },
-    async (c) => { await c.collectVlans(); }
+    async (c) => { await c.collectVlans(); },
+    {
+      afterApplied: async (c) => {
+        if (!revertAt || !before) return {};
+        try {
+          const armed = await armPortRevert(c, {
+            deviceId: Number(req.params.id), port: req.params.name, before, at: revertAt,
+            user: { userId: req.user?.userId, username: req.user?.username },
+          });
+          if (!armed) return { timed_change: null, timed_change_note: 'The port was already set this way, so there is nothing to change back.' };
+          return { timed_change: { id: armed.id, revert_at: revertAt.toISOString(), summary: armed.summary }, timed_change_note: armed.note };
+        } catch (err) {
+          return { timed_change_error: `The change was applied, but the change back was not scheduled: ${(err as Error).message}` };
+        }
+      },
+    },
   );
 });
 
@@ -1372,6 +1485,7 @@ const FW_FIELD_MAP: Record<string, string> = {
   src_address: 'src-address', dst_address: 'dst-address',
   src_port: 'src-port', dst_port: 'dst-port',
   in_interface: 'in-interface', out_interface: 'out-interface',
+  in_interface_list: 'in-interface-list', out_interface_list: 'out-interface-list',
   connection_state: 'connection-state', jump_target: 'jump-target',
   log: 'log', log_prefix: 'log-prefix',
   src_address_list: 'src-address-list', dst_address_list: 'dst-address-list',
@@ -1776,6 +1890,95 @@ router.post('/:id/firewall/move', requireWrite, async (req, res) => {
     async (c) => { await c.moveFirewallRule(ruleId, dest, family); return { message: 'Rule moved' }; });
 });
 
+// POST /api/devices/:id/firewall/bulk[?family=ipv6]  { ids, action, position?, destination?, comment? }
+// Several filter rules at once (#591): enable, disable, delete, move or
+// comment them, as one change under Change Guard.
+router.post('/:id/firewall/bulk', requireWrite, async (req, res) => {
+  const family = familyOf(req, res);
+  if (!family) return;
+  if (await zoneManaged(req, res, family)) return;
+  const parsed = parseBulkRequest(req.body);
+  if ('error' in parsed) return res.status(400).json({ error: parsed.error });
+  // Planned against the rules as they are now, read once over a short connection.
+  const deviceRow = await queryOne<DeviceRow>(`SELECT * FROM devices WHERE id = $1`, [req.params.id]);
+  if (!deviceRow) return res.status(404).json({ error: 'Device not found' });
+  const reader = new DeviceCollector(deviceRow);
+  let rules: Record<string, string>[];
+  try {
+    await reader.connect();
+    rules = await reader.getFirewallRules(family);
+  } catch (err) {
+    return res.status(502).json({ error: `Couldn't read the firewall rules: ${(err as Error).message}` });
+  } finally {
+    reader.disconnect();
+  }
+  const plan = planBulk(rules, parsed, family);
+  if ('error' in plan) return res.status(409).json({ error: plan.error });
+  if (plan.steps.length === 0) return res.json({ message: 'Nothing to change: the rules are already that way.', changed: 0 });
+  const meta = family === 'ipv6'
+    ? await ipv6WriteMeta(req.params.id, `firewall.bulk-${parsed.action}`, plan.summary)
+    : { kind: `firewall.bulk-${parsed.action}`, summary: plan.summary, change: { kind: 'batch', changes: plan.changes } as PlannedChange };
+  await withGuardedChange(req.params.id, req, res, meta, async (c) => {
+    let wrote = false;
+    try {
+      for (const s of plan.steps) {
+        if (s.op === 'set') await c.updateFirewallRule(s.id, s.fields, family);
+        else if (s.op === 'remove') await c.deleteFirewallRule(s.id, family);
+        else await c.moveFirewallRule(s.id, s.destination, family);
+        wrote = true;
+      }
+    } catch (err) {
+      throw stepFailure(err, wrote);
+    }
+    return { message: plan.done, changed: plan.steps.length };
+  });
+});
+
+// ─── Port tags (#590) ─────────────────────────────────────────────────────────
+// Kept in the manager only: nothing here is sent to the device.
+
+// GET /api/devices/:id/port-tags — what the faceplate colors ports by (Port colors) and the tags on each port.
+router.get('/:id/port-tags', async (req, res) => {
+  const dev = await queryOne<{ port_color_mode: string }>(`SELECT port_color_mode FROM devices WHERE id = $1`, [req.params.id]);
+  if (!dev) return res.status(404).json({ error: 'Device not found' });
+  const rows = await query<{ interface: string; tag_id: number }>(
+    `SELECT a.interface, a.tag_id FROM port_tag_assignments a JOIN port_tags t ON t.id = a.tag_id
+      WHERE a.device_id = $1 ORDER BY lower(t.name)`, [req.params.id]);
+  const ports: Record<string, number[]> = {};
+  for (const r of rows) (ports[r.interface] ??= []).push(r.tag_id);
+  return res.json({ mode: dev.port_color_mode, ports });
+});
+
+// PUT /api/devices/:id/port-tags { ports[], add?: tagId[], remove?: tagId[] }
+router.put('/:id/port-tags', requireWrite, async (req, res) => {
+  const change = portTagChange(req.body);
+  if ('error' in change) return res.status(400).json({ error: change.error });
+  const ids = [...change.add, ...change.remove];
+  const known = await query<{ id: number }>(`SELECT id FROM port_tags WHERE id = ANY($1::int[])`, [ids]);
+  if (known.length !== ids.length) return res.status(409).json({ error: 'One of the tags no longer exists. Refresh and try again.' });
+  if (change.add.length) {
+    await query(
+      `INSERT INTO port_tag_assignments (tag_id, device_id, interface)
+       SELECT t, $1, p FROM unnest($2::int[]) t CROSS JOIN unnest($3::text[]) p
+       ON CONFLICT DO NOTHING`, [req.params.id, change.add, change.ports]);
+  }
+  if (change.remove.length) {
+    await query(`DELETE FROM port_tag_assignments WHERE device_id = $1 AND tag_id = ANY($2::int[]) AND interface = ANY($3::text[])`,
+      [req.params.id, change.remove, change.ports]);
+  }
+  return res.json({ message: 'Tags saved' });
+});
+
+// PUT /api/devices/:id/port-colors { mode: off | tags | vlans | bridges | dot1x } — what this device's faceplate colors ports by.
+const PORT_COLOR_MODES = ['off', 'tags', 'vlans', 'bridges', 'dot1x'];
+router.put('/:id/port-colors', requireWrite, async (req, res) => {
+  const mode = req.body?.mode;
+  if (!PORT_COLOR_MODES.includes(mode)) return res.status(400).json({ error: `mode must be one of ${PORT_COLOR_MODES.join(', ')}` });
+  const rows = await query(`UPDATE devices SET port_color_mode = $1 WHERE id = $2 RETURNING id`, [mode, req.params.id]);
+  if (!rows.length) return res.status(404).json({ error: 'Device not found' });
+  return res.json({ mode });
+});
+
 // ─── Quick rules (#330) ───────────────────────────────────────────────────────
 
 function quickOptions(src: Record<string, unknown>): { preset: QuickPreset | null; options: QuickOptions } {
@@ -1824,6 +2027,20 @@ async function quickPlanFor(collector: DeviceCollector, device: DeviceRow, famil
   // Only an address of this family is added for it, so only that one is named.
   return { live, managerIp: managerIp && net.isIP(managerIp) === (family === 'ipv6' ? 6 : 4) ? managerIp : null, plan };
 }
+
+// GET /api/devices/:id/firewall/interfaces — interface and interface-list names
+// for the rule editors' pickers (#600). Changes nothing.
+router.get('/:id/firewall/interfaces', async (req, res) => {
+  const deviceRow = await queryOne<DeviceRow>(`SELECT * FROM devices WHERE id = $1`, [req.params.id]);
+  if (!deviceRow) return res.status(404).json({ error: 'Device not found' });
+  const collector = new DeviceCollector(deviceRow);
+  try {
+    await collector.connect();
+    return res.json(await collector.getInterfaceNames());
+  } finally {
+    collector.disconnect();
+  }
+});
 
 // GET /api/devices/:id/firewall/quick?family=&preset=&lan=&lan_kind=&wan=&wan_kind=&fasttrack=&list=&addresses=&services=
 // The plan, and what the form offers (interface lists, interfaces, services). Changes nothing.
@@ -1955,6 +2172,7 @@ const NAT_FIELD_MAP: Record<string, string> = {
   src_address: 'src-address', dst_address: 'dst-address',
   src_port: 'src-port', dst_port: 'dst-port',
   in_interface: 'in-interface', out_interface: 'out-interface',
+  in_interface_list: 'in-interface-list', out_interface_list: 'out-interface-list',
   to_addresses: 'to-addresses', to_ports: 'to-ports',
   log: 'log', log_prefix: 'log-prefix',
 };
@@ -3753,8 +3971,11 @@ router.get('/:id/routing/isis', async (req, res) => {
 // simulated, but deleting the instance that carries the route back to the
 // manager is undone automatically instead of stranding the device (P2-8).
 router.post('/:id/routing/ospf/instance', requireWrite, async (req, res) => {
-  await withGuardedChange(req.params.id, req, res, { kind: 'routing.ospf.instance.post', summary: 'Add routing ospf instance' },
-    async (collector) => { await collector.addOspfInstance(req.body); return { success: true }; });
+  // Checked, not passed to RouterOS as it came (#629).
+  const inst = parseOspfInstance(req.body ?? {});
+  if ('error' in inst) return res.status(400).json({ error: inst.error });
+  await withGuardedChange(req.params.id, req, res, { kind: 'routing.ospf.instance.post', summary: `Add OSPF instance ${inst.name}` },
+    async (collector) => { await collector.addOspfInstance(inst); return { success: true }; });
 });
 
 router.delete('/:id/routing/ospf/instance/:itemId', requireWrite, async (req, res) => {
@@ -3763,8 +3984,37 @@ router.delete('/:id/routing/ospf/instance/:itemId', requireWrite, async (req, re
 });
 
 router.post('/:id/routing/ospf/area', requireWrite, async (req, res) => {
-  await withGuardedChange(req.params.id, req, res, { kind: 'routing.ospf.area.post', summary: 'Add routing ospf area' },
-    async (collector) => { await collector.addOspfArea(req.body); return { success: true }; });
+  const a = parseOspfArea(req.body ?? {});
+  if ('error' in a) return res.status(400).json({ error: a.error });
+  await withGuardedChange(req.params.id, req, res, { kind: 'routing.ospf.area.post', summary: `Add OSPF area ${a.name} (${a.areaId})` },
+    async (collector) => { await collector.addOspfArea(areaParams(a, false)); return { success: true }; });
+});
+
+// Edit an area, and add, edit or remove its ranges (#606).
+router.put('/:id/routing/ospf/area/:itemId', requireWrite, async (req, res) => {
+  const a = parseOspfArea(req.body ?? {});
+  if ('error' in a) return res.status(400).json({ error: a.error });
+  await withGuardedChange(req.params.id, req, res, { kind: 'routing.ospf.area.put', summary: `Change OSPF area ${a.name} (${a.areaId})` },
+    async (collector) => { await collector.setOspfArea(decodeURIComponent(req.params.itemId), areaParams(a, true), areaUnset(a)); return { success: true }; });
+});
+
+router.post('/:id/routing/ospf/area-range', requireWrite, async (req, res) => {
+  const r = parseOspfRange(req.body ?? {});
+  if ('error' in r) return res.status(400).json({ error: r.error });
+  await withGuardedChange(req.params.id, req, res, { kind: 'routing.ospf.range.post', summary: `Add OSPF range ${r.prefix} to area ${r.area}` },
+    async (collector) => { await collector.addOspfRange(rangeParams(r, false)); return { success: true }; });
+});
+
+router.put('/:id/routing/ospf/area-range/:itemId', requireWrite, async (req, res) => {
+  const r = parseOspfRange(req.body ?? {});
+  if ('error' in r) return res.status(400).json({ error: r.error });
+  await withGuardedChange(req.params.id, req, res, { kind: 'routing.ospf.range.put', summary: `Change OSPF range ${r.prefix} in area ${r.area}` },
+    async (collector) => { await collector.setOspfRange(decodeURIComponent(req.params.itemId), rangeParams(r, true), r.cost === null); return { success: true }; });
+});
+
+router.delete('/:id/routing/ospf/area-range/:itemId', requireWrite, async (req, res) => {
+  await withGuardedChange(req.params.id, req, res, { kind: 'routing.ospf.range.delete', summary: 'Remove OSPF area range' },
+    async (collector) => { await collector.removeOspfRange(decodeURIComponent(req.params.itemId)); return { success: true }; });
 });
 
 router.delete('/:id/routing/ospf/area/:itemId', requireWrite, async (req, res) => {
@@ -3787,16 +4037,86 @@ router.post('/:id/routing/bgp/connection', requireWrite, async (req, res) => {
   const parsed = parseBgpConnection(req.body ?? {});
   if ('error' in parsed) return res.status(400).json({ error: parsed.error });
   await withGuardedChange(req.params.id, req, res,
-    { kind: 'routing.bgp.connection.post', summary: `Add BGP connection ${parsed.name} to ${parsed.remoteAddress} (AS ${parsed.remoteAs})` },
+    { kind: 'routing.bgp.connection.post', summary: `Add BGP connection ${parsed.name} to ${parsed.remoteAddress}${parsed.remoteAs ? ` (AS ${parsed.remoteAs})` : ''}` },
     async (collector) => {
       const r = await collector.addBgpConnection(parsed);
       return { success: true, ...(r.instanceCreated ? { instance_created: r.instanceCreated } : {}) };
     });
 });
 
+// PUT /api/devices/:id/routing/bgp/connection/:itemId — change a connection's
+// peer, role and options (#629); its instance and local AS stay.
+router.put('/:id/routing/bgp/connection/:itemId', requireWrite, async (req, res) => {
+  const parsed = parseBgpConnection(req.body ?? {});
+  if ('error' in parsed) return res.status(400).json({ error: parsed.error });
+  const itemId = decodeURIComponent(req.params.itemId);
+  if (!/^\*[0-9A-Fa-f]+$/.test(itemId)) return res.status(400).json({ error: 'Not a connection id' });
+  await withGuardedChange(req.params.id, req, res,
+    { kind: 'routing.bgp.connection.put', summary: `Change BGP connection ${parsed.name} to ${parsed.remoteAddress}${parsed.remoteAs ? ` (AS ${parsed.remoteAs})` : ''}` },
+    async (collector) => { await collector.editBgpConnection(itemId, parsed); return { success: true }; });
+});
+
+// BGP instances (#629): add, change and remove, on RouterOS 7.20 and later.
+router.post('/:id/routing/bgp/instance', requireWrite, async (req, res) => {
+  const inst = parseBgpInstance(req.body ?? {});
+  if ('error' in inst) return res.status(400).json({ error: inst.error });
+  await withGuardedChange(req.params.id, req, res, { kind: 'routing.bgp.instance.post', summary: `Add BGP instance ${inst.name} (AS ${inst.as})` },
+    async (collector) => { await collector.addBgpInstance(inst); return { success: true }; });
+});
+
+router.put('/:id/routing/bgp/instance/:itemId', requireWrite, async (req, res) => {
+  const inst = parseBgpInstance(req.body ?? {});
+  if ('error' in inst) return res.status(400).json({ error: inst.error });
+  const itemId = decodeURIComponent(req.params.itemId);
+  if (!/^\*[0-9A-Fa-f]+$/.test(itemId)) return res.status(400).json({ error: 'Not an instance id' });
+  await withGuardedChange(req.params.id, req, res, { kind: 'routing.bgp.instance.put', summary: `Change BGP instance ${inst.name} (AS ${inst.as})` },
+    async (collector) => { await collector.setBgpInstance(itemId, inst); return { success: true }; });
+});
+
+router.delete('/:id/routing/bgp/instance/:itemId', requireWrite, async (req, res) => {
+  const itemId = decodeURIComponent(req.params.itemId);
+  if (!/^\*[0-9A-Fa-f]+$/.test(itemId)) return res.status(400).json({ error: 'Not an instance id' });
+  await withGuardedChange(req.params.id, req, res, { kind: 'routing.bgp.instance.delete', summary: 'Remove a BGP instance' },
+    async (collector) => { await collector.removeBgpInstance(itemId); return { success: true }; });
+});
+
 router.delete('/:id/routing/bgp/connection/:itemId', requireWrite, async (req, res) => {
   await withGuardedChange(req.params.id, req, res, { kind: 'routing.bgp.connection.delete', summary: 'Remove routing bgp connection' },
     async (collector) => { await collector.removeBgpConnection(decodeURIComponent(req.params.itemId)); return { success: true }; });
+});
+
+// ─── BFD (#629) ───────────────────────────────────────────────────────────────
+router.get('/:id/routing/bfd', async (req, res) => {
+  const deviceRow = await queryOne<DeviceRow>(`SELECT * FROM devices WHERE id = $1`, [req.params.id]);
+  if (!deviceRow) return res.status(404).json({ error: 'Device not found' });
+  const collector = new DeviceCollector(deviceRow);
+  try {
+    await collector.connect();
+    return res.json(await collector.getBfdData());
+  } finally { collector.disconnect(); }
+});
+
+router.post('/:id/routing/bfd', requireWrite, async (req, res) => {
+  const parsed = parseBfdConfig(req.body ?? {});
+  if ('error' in parsed) return res.status(400).json({ error: parsed.error });
+  await withGuardedChange(req.params.id, req, res, { kind: 'routing.bfd.post', summary: `Run BFD on ${parsed.interfaces}` },
+    async (collector) => { await collector.addBfdConfiguration(parsed); return { success: true }; });
+});
+
+router.put('/:id/routing/bfd/:itemId', requireWrite, async (req, res) => {
+  const parsed = parseBfdConfig(req.body ?? {});
+  if ('error' in parsed) return res.status(400).json({ error: parsed.error });
+  const itemId = decodeURIComponent(req.params.itemId);
+  if (!/^\*[0-9A-Fa-f]+$/.test(itemId)) return res.status(400).json({ error: 'Not a BFD configuration id' });
+  await withGuardedChange(req.params.id, req, res, { kind: 'routing.bfd.put', summary: `Change BFD on ${parsed.interfaces}` },
+    async (collector) => { await collector.setBfdConfiguration(itemId, parsed); return { success: true }; });
+});
+
+router.delete('/:id/routing/bfd/:itemId', requireWrite, async (req, res) => {
+  const itemId = decodeURIComponent(req.params.itemId);
+  if (!/^\*[0-9A-Fa-f]+$/.test(itemId)) return res.status(400).json({ error: 'Not a BFD configuration id' });
+  await withGuardedChange(req.params.id, req, res, { kind: 'routing.bfd.delete', summary: 'Remove a BFD configuration' },
+    async (collector) => { await collector.removeBfdConfiguration(itemId); return { success: true }; });
 });
 
 // ─── Routing Tables ───────────────────────────────────────────────────────────

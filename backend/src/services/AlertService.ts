@@ -9,6 +9,7 @@ import { openConfig } from '../utils/alertChannelSecrets';
 import { resolveAlertTarget } from '../utils/alertTarget';
 import { isDeviceInMaintenance } from '../routes/maintenanceWindows';
 import { stripTrailingSlashes } from '../utils/trailingSlashes';
+import { channelTakesAlert, channelTakesType } from '../utils/alertChannelSites';
 
 export type AlertEventType =
   | 'device_offline'
@@ -37,6 +38,7 @@ export type AlertEventType =
   | 'mlag_degraded'
   | 'platform_backup_failed'
   | 'scheduled_command_failed'
+  | 'timed_change_failed'
   | 'device_cert_renewal_failed';
 
 export interface AlertContext {
@@ -45,6 +47,11 @@ export interface AlertContext {
   details?: string;
   /** Override the per-alert cooldown key (default: `${eventType}:${deviceId|'global'}`). */
   cooldownKey?: string;
+  /**
+   * The site an alert without a device is about (a site going quiet, a new
+   * neighbour), for channels limited to sites (#589). With a device, its site.
+   */
+  siteId?: number | null;
 }
 
 interface AlertRule {
@@ -62,6 +69,10 @@ interface AlertChannel {
   type: 'email' | 'slack' | 'discord' | 'telegram' | 'ntfy' | 'gotify';
   enabled: boolean;
   config: Record<string, unknown>;
+  /** The sites this channel is limited to; empty or null is every alert (#589). */
+  site_ids?: number[] | null;
+  /** Alert types this channel gets; empty or null is every type (#589). */
+  event_types?: string[] | null;
 }
 
 // In-memory cooldown map (keyed by "eventType:deviceId")
@@ -94,6 +105,7 @@ const EVENT_LABELS: Record<string, string> = {
   mlag_degraded:            'MLAG Degraded',
   platform_backup_failed:   'Platform Backup Failed',
   scheduled_command_failed: 'Scheduled Command Failed',
+  timed_change_failed: 'Timed Change Failed',
   device_cert_renewal_failed: 'Device Certificate Renewal Failed',
 };
 
@@ -123,6 +135,7 @@ const EVENT_EMOJI: Record<string, string> = {
   mlag_degraded:            '🔗',
   platform_backup_failed:   '💾',
   scheduled_command_failed: '⏰',
+  timed_change_failed: '⏰',
   device_cert_renewal_failed: '🔐',
 };
 
@@ -164,10 +177,12 @@ export class AlertService {
         })
       ).catch(() => {});
 
-      // Get enabled channels
-      const channels = await query<AlertChannel>(
+      // Get enabled channels, then keep those that take this alert's type and site (#589).
+      const enabled = (await query<AlertChannel>(
         `SELECT * FROM alert_channels WHERE enabled = true ORDER BY id`
-      );
+      )).filter((ch) => channelTakesType(ch.event_types, eventType));
+      const siteId = enabled.some((ch) => ch.site_ids?.length) ? await this.alertSite(ctx) : null;
+      const channels = enabled.filter((ch) => channelTakesAlert(ch.site_ids, siteId));
       if (channels.length === 0) return;
 
       // Dispatch concurrently, don't let one failure block others
@@ -196,6 +211,15 @@ export class AlertService {
     } catch (err) {
       console.error('[AlertService] Dispatch error:', err);
     }
+  }
+
+  /** The site an alert belongs to: its device's, else the one it names, else none. */
+  private async alertSite(ctx: AlertContext): Promise<number | null> {
+    if (ctx.deviceId != null) {
+      const [d] = await query<{ site_id: number | null }>(`SELECT site_id FROM devices WHERE id = $1`, [ctx.deviceId]);
+      if (d) return d.site_id;
+    }
+    return ctx.siteId ?? null;
   }
 
   async getRule(eventType: string): Promise<AlertRule | null> {
