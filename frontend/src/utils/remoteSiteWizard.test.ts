@@ -4,7 +4,7 @@ import {
   addBody, addFailure, checkEndpoint, checkSiteName, closeWarning, createOutcome, createSiteBody, endpointInUse,
   forwardingOutcome, forwardingState, formatAgo, removeOutcome,
   hubOptions, initialWizard, ipv4Subnet, loginErrors, scriptFileName, scriptInput, siteAction, siteExpired, siteFormErrors, siteSubnet,
-  statusView, wizardReducer, expiryFailingReason, removeOffersReview, EXPIRY_FAILING_CHIP, type WizardState,
+  statusView, wizardReducer, expiryFailingReason, removeOffersReview, removeServiceNote, EXPIRY_FAILING_CHIP, ADD_PORTS_NOTE, type WizardState,
 } from './remoteSiteWizard';
 import { buildRemoteSiteScript } from './remoteSiteScript';
 
@@ -249,6 +249,10 @@ describe('removing an expired site (S10)', () => {
     expect(removeOffersReview(true)).toBe(false);
     expect(removeOffersReview(false)).toBe(true);
   });
+  it("names the script's /ip service change, which removing the site leaves on the router (R2)", () => {
+    expect(removeServiceNote('10.255.0.1/24')).toMatchObject({ menu: '/ip service', description: expect.stringContaining('10.255.0.1/32') });
+    expect(removeServiceNote('not an address')).toBeNull();
+  });
 });
 
 describe('expired sites (S10)', () => {
@@ -281,6 +285,30 @@ describe('add step login', () => {
     expect(loginErrors({ name: 'Shop', presetId: null, username: 'admin', password: 'pw', apiPort: '99999' }))
       .toBe('API port must be a number from 1 to 65535.');
     expect(loginErrors({ name: ' ', presetId: 5, username: '', password: '', apiPort: '' })).toBe('Name the device.');
+  });
+  it('takes only an API port the tunnel firewall rule lets through, typed or from the preset (R6)', () => {
+    const login = { name: 'Shop', presetId: null, username: 'admin', password: 'pw' };
+    for (const p of ['', '8728', '8729', ' 8729 ']) expect(loginErrors({ ...login, apiPort: p })).toBeNull();
+    for (const p of ['22', '8080', '18729']) {
+      expect(loginErrors({ ...login, apiPort: p })).toBe(`API port ${p.trim()} can't be used for the site router. The API login uses port 8728 (API) `
+        + 'or 8729 (API-SSL); the tunnel also opens 22, but only for SSH. Use 8728 or 8729, or leave it blank.');
+    }
+    const preset = { name: 'Shop', presetId: 5, username: '', password: '', apiPort: '' };
+    expect(loginErrors(preset, 8729)).toBeNull();
+    expect(loginErrors(preset, null)).toBeNull();
+    expect(loginErrors(preset, 2000)).toBe("The preset's API port, 2000, can't be used for the site router. The API login uses port 8728 (API) "
+      + 'or 8729 (API-SSL); the tunnel also opens 22, but only for SSH. Enter the login here instead, with 8728, 8729 or a blank port.');
+    expect(ADD_PORTS_NOTE).toBe("The script's firewall rule lets the hub reach the site router on TCP 8728 (API), 8729 (API-SSL) and 22 (SSH) only, "
+      + 'so the API port must be 8728 or 8729.');
+  });
+  it("says to check the site's firewall when the login check timed out (lab, L32)", () => {
+    const said = 'Couldn\'t log in to Shop through core within 45 s. Check the firewall.';
+    expect(addFailure({ response: { status: 504, data: { error: said, code: 'site_unreachable' } } }))
+      .toEqual({ gone: false, retry: true, message: said });
+    // A proxy gave up first, with no answer from MikroMan.
+    expect(addFailure({ response: { status: 504, data: '<html>504 Gateway Time-out</html>' } })).toEqual({ gone: false, retry: true,
+      message: "MikroMan didn't answer in time while logging in to the site router through the hub. Check that the site router's firewall "
+        + 'accepts API and SSH from the hub\'s tunnel address above its drop rules (the script places that rule), then try Add again.' });
   });
   it('builds the add body: a preset, or the login with an optional API port', () => {
     expect(addBody({ name: ' Shop ', presetId: 5, username: 'admin', password: 'pw', apiPort: '8729' }))
@@ -413,7 +441,13 @@ describe('addFailure', () => {
   });
   it('asks to retry shortly while another add of the site runs', () => {
     expect(addFailure(err(409, { error: 'Shop is already being added as a device. Wait for that to finish.', code: 'already_adding' }))).toEqual({
-      gone: false, retry: true, message: 'Shop is already being added as a device. Wait for that to finish. Try again in a moment.',
+      gone: false, retry: true, message: 'Shop is already being added as a device. Wait for that to finish.',
+    });
+    // An add that timed out is still being checked: its own words say when to try again (R1-001).
+    const late = 'Shop is still being checked from the last try; wait a minute and Add again.';
+    expect(addFailure(err(409, { error: late, code: 'already_adding' }))).toEqual({ gone: false, retry: true, message: late });
+    expect(addFailure(err(409, { code: 'already_adding' }))).toEqual({
+      gone: false, retry: true, message: 'This site is already being added as a device. Try again in a moment.',
     });
   });
   it("passes any other refusal through in the server's words", () => {
