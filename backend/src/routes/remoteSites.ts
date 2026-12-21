@@ -28,10 +28,10 @@ import { pollerService } from '../services/pollerRef';
 import { removeDevice } from '../services/deviceRemoval';
 import { logSafe } from '../utils/logSafe';
 import {
-  claimHubJumpHost, createHubJumpHost, doneAdding, dropReservation, findHubJumpHost, forgetRemoteSite, forwardingChange,
+  claimHubJumpHost, createHubJumpHost, doneAdding, dropReservation, expiredStatus, expiryFailing, findHubJumpHost, forgetRemoteSite, forwardingChange,
   getHub, getRemoteSite, hubInterfaces, hubJumpHosts, hubTaken, interfaceAddresses, isWireguardKey, keyRefusal, linkDevice,
-  listRemoteSites, matchPeer, newJumpHostSite, parseEndpoint, parseSiteName, peerComment, privateEndpoint, readHub, readHubPeers,
-  reserveRemoteSite, sitesAddresses, siteStatus, siteToSiteTunnel, startAdding,
+  listRemoteSites, matchPeer, newJumpHostSite, noteFirstConnection, parseEndpoint, parseSiteName, peerComment, privateEndpoint, readHub,
+  readHubPeers, reserveRemoteSite, sitesAddresses, siteStatus, siteToSiteTunnel, startAdding,
   type HubClaim, type HubDevice, type HubInterfaceView, type HubJumpHost, type HubState, type RemoteSiteRow, type SiteStatus,
 } from '../services/remoteSites';
 
@@ -148,12 +148,20 @@ const unclaimed = (c: HubClaim, j: HubJumpHost, hub: HubDevice): string[] => {
   return [];
 };
 
+/** Whether its expiry keeps failing (3 tries or more), and why: GET / and the status routes say so. */
+const failingFields = (r: Parameters<typeof expiryFailing>[0]) => {
+  const reason = expiryFailing(r);
+  return { expiry_failing: reason !== null, expiry_failing_reason: reason };
+};
+
 const publicRow = (r: RemoteSiteRow) => ({
   id: r.id, name: r.name, hub_device_id: r.hub_device_id, wg_interface: r.wg_interface,
   tunnel_address: r.tunnel_address, hub_tunnel_address: r.hub_tunnel_address, hub_endpoint: r.hub_endpoint,
   public_key: r.public_key, site_id: r.site_id, jump_host_id: r.jump_host_id, device_id: r.device_id,
   has_device: r.device_id !== null,
   created_by: r.created_by, created_at: r.created_at,
+  first_connected_at: r.first_connected_at, expired_at: r.expired_at, expiry_refused: r.expiry_refused,
+  ...failingFields(r),
 });
 
 type ListedSite = Awaited<ReturnType<typeof listRemoteSites>>[number];
@@ -173,9 +181,10 @@ const routerSeen = (user: AuthPayload, r: Pick<ListedSite, 'device_id' | 'device
   r.device_id !== null && roleInSite(user, r.device_site_id) !== null;
 
 /** A site's status as the routes give it, its router's id only when `seen`. */
-const statusBody = (row: Pick<RemoteSiteRow, 'id' | 'device_id'>, status: SiteStatus, seen: boolean) => ({
+const statusBody = (row: RemoteSiteRow, status: SiteStatus, seen: boolean) => ({
   id: row.id, ...status, device_id: seen ? row.device_id : null, has_device: row.device_id !== null,
   ready_to_add: status.state === 'connected' && row.device_id === null,
+  ...failingFields(row),
 });
 
 // GET /api/remote-sites — the sites whose hub the account can see; with a
@@ -184,7 +193,11 @@ router.get('/', async (req, res) => {
   res.json((await visibleSites(req)).map((r) => {
     // The site's router is named, and pointed to, only for an account that can see its site.
     const seen = routerSeen(req.user!, r);
-    return { ...publicRow(r), device_id: seen ? r.device_id : null, hub_name: r.hub_name, device_name: seen ? r.device_name : null };
+    return {
+      ...publicRow(r), device_id: seen ? r.device_id : null, hub_name: r.hub_name, device_name: seen ? r.device_name : null,
+      // The one state known without reading the hub; the others come from /status.
+      state: r.expired_at !== null ? 'expired' as const : null,
+    };
   }));
 });
 
@@ -200,17 +213,27 @@ router.get('/status', async (req, res) => {
     if (!hubId) return res.status(400).json({ error: 'hub must be the id of a hub router.' });
   }
   const rows = (await visibleSites(req)).filter((r) => hubId === null || r.hub_device_id === hubId);
-  const hubIds = [...new Set(rows.map((r) => r.hub_device_id))];
+  // An expired site's peer is gone: its hub is read only for its other sites.
+  const hubIds = [...new Set(rows.filter((r) => r.expired_at === null).map((r) => r.hub_device_id))];
   const hubs = hubIds.length ? await query<HubDevice>(`SELECT * FROM devices WHERE id = ANY($1::int[])`, [hubIds]) : [];
   const live = await liveForDevices('remote-site-peers', hubs, (c) => readHubPeers(c), { maxAgeMs: 30_000, waitMs: 3000 });
-  res.json(rows.map((r) => {
+  const out = [];
+  for (const r of rows) {
+    if (r.expired_at !== null) {
+      out.push({ id: r.id, hub_device_id: r.hub_device_id, status: statusBody(r, expiredStatus(r), routerSeen(req.user!, r)),
+        fetched_at: null, refreshing: false, error: null });
+      continue;
+    }
     const e = live.get(r.hub_device_id);
-    return {
+    const status = e?.data ? siteStatus(r, e.data) : null;
+    if (status) await noteFirstConnection(r, status, { id: r.hub_device_id, name: r.hub_name });
+    out.push({
       id: r.id, hub_device_id: r.hub_device_id,
-      status: e?.data ? statusBody(r, siteStatus(r, e.data), routerSeen(req.user!, r)) : null,
+      status: status ? statusBody(r, status, routerSeen(req.user!, r)) : null,
       fetched_at: e?.fetchedAt ?? null, refreshing: e?.refreshing ?? false, error: e?.error ?? null,
-    };
-  }));
+    });
+  }
+  res.json(out);
 });
 
 interface HubLive { interfaces: HubInterfaceView[]; forwarding: string | null }
@@ -442,11 +465,15 @@ router.post('/hubs/:deviceId/forwarding', requireWrite, async (req, res) => {
 // GET / does: only for an account that can see the router's site.
 router.get('/:id/status', async (req, res) => {
   const row = siteOf.get(req)!;
+  const seen = row.device_id !== null && await roleOnDevice(req.user!, row.device_id) !== null;
+  // Its peer is gone: nothing to read.
+  if (row.expired_at !== null) return res.json(statusBody(row, expiredStatus(row), seen));
   const hub = (await getHub(row.hub_device_id))!;
   const peers = await onHub(hub, res, '', (c) => c.getWireGuardPeers());
   if (!peers) return;
-  const seen = row.device_id !== null && await roleOnDevice(req.user!, row.device_id) !== null;
-  return res.json(statusBody(row, siteStatus(row, peers), seen));
+  const status = siteStatus(row, peers);
+  await noteFirstConnection(row, status, hub);
+  return res.json(statusBody(row, status, seen));
 });
 
 // POST /api/remote-sites/:id/add — once the site has connected, add its
@@ -458,10 +485,12 @@ router.post('/:id/add', requireWrite, async (req, res) => {
   const row = siteOf.get(req)!;
   const alreadyAdded = { error: `${row.name} is already added as a device.`, code: 'already_added' };
   if (row.device_id !== null) return res.status(409).json(alreadyAdded);
+  if (row.expired_at !== null) return res.status(409).json({ error: expiredStatus(row).reason, code: 'expired', state: 'expired' });
   const hub = (await getHub(row.hub_device_id))!;
   const peers = await onHub(hub, res, '', (c) => c.getWireGuardPeers());
   if (!peers) return;
   const status = siteStatus(row, peers);
+  await noteFirstConnection(row, status, hub);
   if (status.state === 'changed') {
     return res.status(409).json({ error: `${hub.name}'s peer for ${row.name} has changed since it was added. ${status.reason}`, code: 'peer_changed', state: status.state });
   }
@@ -552,6 +581,11 @@ router.delete('/:id', requireWrite, async (req, res) => {
     return res.status(403).json({ error: `You need operator access to ${row.name}'s device to remove the site.` });
   }
   const hub = (await getHub(row.hub_device_id))!;
+  // Its peer was taken off the hub when it expired: only the record is left.
+  if (row.expired_at !== null) {
+    await forgetRemoteSite(row);
+    return res.json({ message: `${row.name} is removed. Its peer was already taken off ${hub.name} when it expired.`, peer: 'expired', device_removed: row.device_id !== null });
+  }
   const peers = await onHub(hub, res, ` to remove the site's peer`, (c) => c.getWireGuardPeers());
   if (!peers) return;
   const m = matchPeer(row, peers);

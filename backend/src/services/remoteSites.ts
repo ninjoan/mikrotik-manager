@@ -23,6 +23,8 @@ import { roleAtLeast, roleOnDevice } from '../utils/siteAccess';
 import type { AuthPayload } from '../middleware/auth';
 import type { DeviceCollector, DeviceRow } from './mikrotik/DeviceCollector';
 import { removeDevice } from './deviceRemoval';
+import { expiredReason } from '../utils/remoteSiteEnrol';
+import { logSafe } from '../utils/logSafe';
 
 type Row = Record<string, string>;
 
@@ -42,6 +44,33 @@ export interface RemoteSiteRow {
   device_id: number | null;
   created_by: string | null;
   created_at: string;
+  /** When the hub was first seen to have the site's handshake; null until then. */
+  first_connected_at: string | null;
+  /** When its peer was taken off the hub because it never connected in time (S10); null while it may still. */
+  expired_at: string | null;
+  /** The minutes it was given before it expired. */
+  expired_after_min: number | null;
+  /** Why the expiry left its peer alone: peer_changed or management_tunnel; null otherwise. */
+  expiry_refused: string | null;
+  /** Failed tries at taking its peer off the hub once its time was up; 0 once it expires or connects. */
+  expiry_attempts: number;
+  /** When the expiry may try again after a failed try; null: as soon as it is due. */
+  expiry_next_at: string | null;
+}
+
+/** Failed tries after which a site's expiry is said to be failing. */
+export const EXPIRY_FAILING_AFTER = 3;
+
+/**
+ * Why a site's expiry is failing, for the list and its status: its time is up,
+ * but its peer couldn't be taken off the hub in EXPIRY_FAILING_AFTER tries or
+ * more. Null otherwise, and for a site whose peer the expiry left alone
+ * (expiry_refused): it isn't trying again then, only looking again hourly.
+ */
+export function expiryFailing(row: Pick<RemoteSiteRow, 'expiry_attempts' | 'expired_at' | 'first_connected_at' | 'device_id' | 'expiry_refused'>): string | null {
+  if (row.expiry_attempts < EXPIRY_FAILING_AFTER || row.expired_at !== null || row.first_connected_at !== null || row.device_id !== null
+    || row.expiry_refused !== null) return null;
+  return `It didn't connect in time, but its peer couldn't be removed from the hub yet (${row.expiry_attempts} tries), so an old script could still connect. Trying again.`;
 }
 
 /** A hub as the routes need it: the device row with its login, which never leaves the server. */
@@ -177,9 +206,10 @@ export interface SiteStatus {
   /**
    * `changed`: the hub has a peer with the site's key that is no longer what
    * was added, so the site can't be added or removed until it is fixed or
-   * removed on the hub. `missing`: the hub has no such peer.
+   * removed on the hub. `missing`: the hub has no such peer. `expired`: it
+   * never connected in time, so the manager took its peer off the hub (S10).
    */
-  state: 'waiting' | 'connected' | 'changed' | 'missing';
+  state: 'waiting' | 'connected' | 'changed' | 'missing' | 'expired';
   reason: string | null;
   /** Seconds since the last handshake; null when there has been none. */
   last_handshake_sec: number | null;
@@ -190,6 +220,14 @@ export interface SiteStatus {
 }
 
 const num = (v: string | undefined): number | null => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+
+/**
+ * Statuses read from a peer that reports a handshake (`last-handshake` set),
+ * whether or not its age could be read (RouterOS 6 prints a long one as
+ * "1w2d03:04:05"): handshakeSeen asks here, so a site that connected long ago
+ * is never taken for one that never did.
+ */
+const sawHandshake = new WeakSet<SiteStatus>();
 
 /** How the site's tunnel stands, from the hub's peers. */
 export function siteStatus(row: Pick<RemoteSiteRow, 'id' | 'wg_interface' | 'tunnel_address' | 'public_key'>, peers: Row[]): SiteStatus {
@@ -206,7 +244,7 @@ export function siteStatus(row: Pick<RemoteSiteRow, 'id' | 'wg_interface' | 'tun
   const addr = p['current-endpoint-address'] || '';
   const port = p['current-endpoint-port'] || '';
   const connected = handshake !== null && handshake < CONNECTED_WITHIN_SEC && !isYes(p.disabled);
-  return {
+  const status: SiteStatus = {
     state: connected ? 'connected' : 'waiting',
     reason: isYes(p.disabled) ? "The hub's peer for this site is disabled." : null,
     last_handshake_sec: handshake,
@@ -214,6 +252,62 @@ export function siteStatus(row: Pick<RemoteSiteRow, 'id' | 'wg_interface' | 'tun
     tx_bytes: num(p.tx),
     endpoint: addr ? (port ? (addr.includes(':') ? `[${addr}]:${port}` : `${addr}:${port}`) : addr) : null,
   };
+  if ((p['last-handshake'] ?? '').trim() !== '') sawHandshake.add(status);
+  return status;
+}
+
+/** An expired site's status: its peer is gone, so the hub isn't read for it. */
+export function expiredStatus(row: Pick<RemoteSiteRow, 'expired_after_min'>): SiteStatus {
+  return { state: 'expired', reason: expiredReason(row.expired_after_min), last_handshake_sec: null, rx_bytes: null, tx_bytes: null, endpoint: null };
+}
+
+/**
+ * Whether the hub has had a handshake from the site's peer as it was added:
+ * once, ever, however long ago, is enough.
+ */
+export const handshakeSeen = (s: SiteStatus): boolean =>
+  (s.state === 'connected' || s.state === 'waiting') && (s.last_handshake_sec !== null || sawHandshake.has(s));
+
+/**
+ * Record the first time the hub is seen to have the site's handshake (S11):
+ * its first_connected_at, and an event on the hub, once (the update decides
+ * which caller is first). A site that connected never expires. True when this
+ * call recorded it.
+ */
+export async function recordFirstConnection(
+  row: Pick<RemoteSiteRow, 'id' | 'name' | 'first_connected_at'>, status: SiteStatus, hub: Pick<HubDevice, 'id' | 'name'>,
+): Promise<boolean> {
+  if (row.first_connected_at !== null || !handshakeSeen(status)) return false;
+  return transaction(async (client) => {
+    const set = await client.query(
+      `UPDATE remote_sites SET first_connected_at = NOW(), expiry_refused = NULL, expiry_attempts = 0, expiry_next_at = NULL
+        WHERE id = $1 AND first_connected_at IS NULL AND expired_at IS NULL RETURNING id`, [row.id]);
+    if (!set.rows.length) return false;
+    await client.query(
+      `INSERT INTO events (device_id, event_time, severity, topic, message) VALUES ($1, NOW(), 'info', 'manager,remote-site', $2)`,
+      [hub.id, `Remote site ${row.name} connected to ${hub.name}${status.endpoint ? ` from ${status.endpoint}` : ''}.`]);
+    return true;
+  });
+}
+
+/**
+ * What a read of the site's status tells the expiry, for a read that must
+ * still answer (a failure is logged, not thrown): its first connection
+ * (recordFirstConnection), and that a peer the expiry left alone because it
+ * had changed is as it was added again, so the expiry may take it off as soon
+ * as it is due, without waiting for its hourly look.
+ */
+export async function noteFirstConnection(
+  row: Pick<RemoteSiteRow, 'id' | 'name' | 'first_connected_at' | 'expiry_refused'>, status: SiteStatus, hub: Pick<HubDevice, 'id' | 'name'>,
+): Promise<void> {
+  try {
+    await recordFirstConnection(row, status, hub);
+    if (row.expiry_refused === 'peer_changed' && status.state === 'waiting') {
+      await query(`UPDATE remote_sites SET expiry_refused = NULL, expiry_next_at = NULL WHERE id = $1 AND expiry_refused = 'peer_changed'`, [row.id]);
+    }
+  } catch (e) {
+    console.warn(`[remote-sites] recording site ${row.id}'s status failed: ${logSafe((e as Error).message)}`);
+  }
 }
 
 // ─── Records ──────────────────────────────────────────────────────────────────

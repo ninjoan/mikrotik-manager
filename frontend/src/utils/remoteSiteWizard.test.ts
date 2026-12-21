@@ -3,8 +3,8 @@ import type { RemoteSite, RemoteSiteHub, RemoteSiteStatus } from '../services/ap
 import {
   addBody, addFailure, checkEndpoint, checkSiteName, closeWarning, createOutcome, createSiteBody, endpointInUse,
   forwardingOutcome, forwardingState, formatAgo, removeOutcome,
-  hubOptions, initialWizard, ipv4Subnet, loginErrors, scriptFileName, scriptInput, siteFormErrors, siteSubnet, statusView,
-  wizardReducer, type WizardState,
+  hubOptions, initialWizard, ipv4Subnet, loginErrors, scriptFileName, scriptInput, siteAction, siteExpired, siteFormErrors, siteSubnet,
+  statusView, wizardReducer, expiryFailingReason, removeOffersReview, EXPIRY_FAILING_CHIP, type WizardState,
 } from './remoteSiteWizard';
 import { buildRemoteSiteScript } from './remoteSiteScript';
 
@@ -24,12 +24,13 @@ const site = (over: Partial<RemoteSite> = {}): RemoteSite => ({
   id: 7, name: 'Shop', hub_device_id: 3, hub_name: 'core', wg_interface: 'wg-sites', tunnel_address: '10.255.0.2/24',
   hub_tunnel_address: '10.255.0.1/24', hub_endpoint: null, public_key: SITE_PUB, site_id: 1, jump_host_id: null,
   device_id: null, device_name: null, has_device: false, created_by: 'admin', created_at: '2026-12-20T10:00:00Z',
+  first_connected_at: null, expired_at: null, expiry_refused: null, expiry_failing: false, expiry_failing_reason: null, state: null,
   ...over,
 });
 
 const status = (over: Partial<RemoteSiteStatus> = {}): RemoteSiteStatus => ({
   id: 7, state: 'waiting', reason: null, last_handshake_sec: null, rx_bytes: null, tx_bytes: null, endpoint: null,
-  device_id: null, has_device: false, ready_to_add: false, ...over,
+  device_id: null, has_device: false, ready_to_add: false, expiry_failing: false, expiry_failing_reason: null, ...over,
 });
 
 const SCRIPT = { tunnelAddress: '10.255.0.2/24', hubPublicKey: HUB_KEY, hubEndpoint: '203.0.113.9', hubPort: 13231, hubTunnelAddress: '10.255.0.1' };
@@ -210,12 +211,64 @@ describe('statusView', () => {
     expect(statusView(status({ state: 'missing', reason: "The hub has no peer with this site's key any more." })))
       .toEqual({ tone: 'bad', label: 'Peer missing on the hub', detail: "The hub has no peer with this site's key any more. Remove the site and connect it again." });
   });
+  it("says an expired site's peer was removed, with the server's reason", () => {
+    const r = "The script wasn't run within 30 minutes, so its peer was removed from the hub. Remove the site and start over.";
+    expect(statusView(status({ state: 'expired', reason: r }))).toEqual({ tone: 'bad', label: 'Expired', detail: r });
+    expect(statusView(status({ state: 'expired' }))).toEqual({ tone: 'bad', label: 'Expired',
+      detail: "The script wasn't run in time, so its peer was removed from the hub. Remove the site and start over." });
+  });
   it('formats ages', () => {
     expect(formatAgo(0)).toBe('0s');
     expect(formatAgo(59)).toBe('59s');
     expect(formatAgo(185)).toBe('3m 5s');
     expect(formatAgo(600)).toBe('10m');
     expect(formatAgo(7500)).toBe('2h 5m');
+  });
+});
+
+describe('a site whose expiry keeps failing (S10)', () => {
+  const why = "It didn't connect in time, but its peer couldn't be removed from the hub yet (3 tries), so an old script could still connect. Trying again.";
+  const failing = { expiry_failing: true, expiry_failing_reason: why };
+  it('says so, from its latest status or as listed', () => {
+    expect(EXPIRY_FAILING_CHIP).toBe("Couldn't remove its hub peer yet — retrying");
+    expect(expiryFailingReason(site(failing))).toBe(why);
+    expect(expiryFailingReason(site(), status(failing))).toBe(why);
+    // The status is read later than the list.
+    expect(expiryFailingReason(site(failing), status())).toBeNull();
+    expect(expiryFailingReason(site())).toBeNull();
+  });
+  it("doesn't once it expired or its router was added", () => {
+    expect(expiryFailingReason(site({ ...failing, expired_at: '2026-12-20T11:00:00Z', state: 'expired' }))).toBeNull();
+    expect(expiryFailingReason(site(failing), status({ ...failing, state: 'expired' }))).toBeNull();
+    expect(expiryFailingReason(site({ ...failing, has_device: true }))).toBeNull();
+  });
+});
+
+describe('removing an expired site (S10)', () => {
+  it('offers no Review changes: its peer is already off the hub, so only the record goes', () => {
+    expect(removeOffersReview(true)).toBe(false);
+    expect(removeOffersReview(false)).toBe(true);
+  });
+});
+
+describe('expired sites (S10)', () => {
+  const expired = { state: 'expired' as const, expired_at: '2026-12-20T10:31:00Z' };
+  it('is expired as listed, or as its latest status says', () => {
+    expect(siteExpired(site())).toBe(false);
+    expect(siteExpired(site(expired))).toBe(true);
+    expect(siteExpired(site(), status({ state: 'expired' }))).toBe(true);
+    expect(siteExpired(site(), status())).toBe(false);
+  });
+  it('offers to start over for an expired site, to resume one still waiting, and neither once added', () => {
+    expect(siteAction(site())).toBe('resume');
+    expect(siteAction(site(), status({ state: 'connected', ready_to_add: true }))).toBe('resume');
+    expect(siteAction(site(expired))).toBe('start_over');
+    expect(siteAction(site(), status({ state: 'expired' }))).toBe('start_over');
+    expect(siteAction(site({ has_device: true }))).toBeNull();
+    expect(siteAction(site(), status({ state: 'connected', has_device: true }))).toBeNull();
+  });
+  it('resumes an expired site at its handshake step, where it says so', () => {
+    expect(initialWizard(site(expired))).toMatchObject({ step: 'wait', script: null });
   });
 });
 
@@ -338,6 +391,8 @@ describe('outcomes of the guarded writes', () => {
   it('closes a removal only once the site is gone; a failed follow-up or undo is an error', () => {
     expect(removeOutcome({ message: 'Shop is removed.', peer: 'removed', device_removed: true })).toEqual({ done: true, tone: 'good', message: 'Shop is removed.' });
     expect(removeOutcome({ message: 'gone', peer: 'missing', device_removed: false })).toEqual({ done: true, tone: 'good', message: 'gone' });
+    expect(removeOutcome({ message: 'Shop is removed. Its peer was already taken off core when it expired.', peer: 'expired', device_removed: false }))
+      .toEqual({ done: true, tone: 'good', message: 'Shop is removed. Its peer was already taken off core when it expired.' });
     expect(removeOutcome({ message: 'kept', peer: 'kept', device_removed: false })).toEqual({ done: false, tone: 'warn', message: 'kept' });
     expect(removeOutcome({ message: 'maybe', peer: 'unknown', device_removed: false })).toEqual({ done: false, tone: 'warn', message: 'maybe' });
     expect(removeOutcome({ message: 'Shop is removed.', peer: 'removed', device_removed: true, follow_up_failed: true })).toEqual({

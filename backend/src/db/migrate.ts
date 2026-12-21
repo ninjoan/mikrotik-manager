@@ -2732,6 +2732,35 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_remote_sites_address
 -- login check. Cleared when it ends; one left by a crash lapses after five
 -- minutes.
 ALTER TABLE remote_sites ADD COLUMN IF NOT EXISTS adding_since TIMESTAMPTZ;
+-- Expiry and first connection (#567): when the hub was first seen to have
+-- the site's handshake (null until then; set once, with an event), and when a
+-- site that never connected had its peer taken off the hub because its
+-- script wasn't run within remote_site_enrol_minutes (expired_after_min: the
+-- minutes it waited, for the reason it shows). expiry_refused: why the expiry
+-- left the peer alone (peer_changed, management_tunnel), so it is logged once;
+-- such a site is looked at again hourly (expiry_next_at).
+-- A site from before first_connected_at was there whose router was added is
+-- taken as connected (its time of creation): only when the column is made, so
+-- a site made since still waits for its handshake. One whose router wasn't
+-- added is looked at as any other: a hub that ever had its handshake keeps it.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = 'remote_sites' AND column_name = 'first_connected_at') THEN
+    ALTER TABLE remote_sites ADD COLUMN first_connected_at TIMESTAMPTZ;
+    UPDATE remote_sites SET first_connected_at = created_at WHERE device_id IS NOT NULL;
+  END IF;
+END $$;
+ALTER TABLE remote_sites ADD COLUMN IF NOT EXISTS expired_at TIMESTAMPTZ;
+ALTER TABLE remote_sites ADD COLUMN IF NOT EXISTS expired_after_min INTEGER;
+ALTER TABLE remote_sites ADD COLUMN IF NOT EXISTS expiry_refused VARCHAR(32);
+-- Tries at taking an expired site's peer off the hub that failed (the hub
+-- couldn't be read, Change Guard refused, put it back or didn't confirm), and
+-- when the next may run: 2, 4, 8... minutes after the last, an hour at most,
+-- and never before Change Guard's revert may have fired. Both start over once
+-- it expires or connects; a site left alone is looked at again an hour later.
+ALTER TABLE remote_sites ADD COLUMN IF NOT EXISTS expiry_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE remote_sites ADD COLUMN IF NOT EXISTS expiry_next_at TIMESTAMPTZ;
 `;
 
 const DEFAULT_SETTINGS = [
@@ -2740,6 +2769,9 @@ const DEFAULT_SETTINGS = [
   { key: 'polling_slow_interval', value: 300 },
   { key: 'polling_logs_interval', value: 60 },
   { key: 'retention_events_days', value: 30 },
+  // A remote site that hasn't connected this many minutes after it was made
+  // has its hub peer removed (#567); 0 never expires one.
+  { key: 'remote_site_enrol_minutes', value: 30 },
   { key: 'retention_firewall_events_days', value: 7 },
   { key: 'retention_proxy_days', value: 30 },
   { key: 'backup_schedule_enabled', value: false },

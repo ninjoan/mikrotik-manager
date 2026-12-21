@@ -4276,7 +4276,21 @@ export interface RemoteSite {
   has_device: boolean;
   created_by: string | null;
   created_at: string;
+  /** When the hub first had its handshake; null until then. A site that connected never expires. */
+  first_connected_at: string | null;
+  /** When its peer was taken off the hub because it didn't connect in time; null while it may still. */
+  expired_at: string | null;
+  /** Why the expiry left its peer on the hub: someone changed it, or it is on the manager's own tunnel. */
+  expiry_refused: 'peer_changed' | 'management_tunnel' | null;
+  /** Its time is up, but its peer couldn't be taken off the hub in 3 tries or more (it keeps trying); `expiry_failing_reason` says so. */
+  expiry_failing: boolean;
+  expiry_failing_reason: string | null;
+  /** `expired`, the one state known without reading the hub; null: ask /status. Only GET /api/remote-sites gives it. */
+  state: 'expired' | null;
 }
+
+/** A site as a write returns it: as listed, without the names and the state. */
+export type RemoteSiteRecord = Omit<RemoteSite, 'hub_name' | 'device_name' | 'state'>;
 
 export interface RemoteSiteHubInterface {
   name: string;
@@ -4342,7 +4356,7 @@ export interface RemoteSiteGuard {
 export interface RemoteSiteCreateResponse {
   message: string;
   /** Null, as `script` is, when Change Guard put the hub back and the site wasn't kept. */
-  remote_site: Omit<RemoteSite, 'hub_name' | 'device_name'> | null;
+  remote_site: RemoteSiteRecord | null;
   script: RemoteSiteScriptValues | null;
   warnings?: string[];
   guard?: RemoteSiteGuard;
@@ -4368,7 +4382,8 @@ export interface RemoteSiteForwardingResponse {
 
 export interface RemoteSiteStatus {
   id: number;
-  state: 'waiting' | 'connected' | 'changed' | 'missing';
+  /** `expired`: it didn't connect in time, so its peer was taken off the hub; `reason` says so. */
+  state: 'waiting' | 'connected' | 'changed' | 'missing' | 'expired';
   reason: string | null;
   last_handshake_sec: number | null;
   rx_bytes: number | null;
@@ -4379,6 +4394,9 @@ export interface RemoteSiteStatus {
   device_id: number | null;
   has_device: boolean;
   ready_to_add: boolean;
+  /** As in RemoteSite: its expiry keeps failing, and why. */
+  expiry_failing: boolean;
+  expiry_failing_reason: string | null;
 }
 
 /** One site in GET /api/remote-sites/status: its status as its hub's peers were last read, kept for 30 seconds. */
@@ -4406,14 +4424,17 @@ export interface RemoteSiteAddBody {
 }
 
 export type RemoteSiteAddResponse = Device & {
-  remote_site: Omit<RemoteSite, 'hub_name' | 'device_name'>;
+  remote_site: RemoteSiteRecord;
   warnings: string[];
 };
 
 export interface RemoteSiteRemoveResponse {
   message: string;
-  /** `kept`/`unknown`: Change Guard put the hub back, so the site and its device stay. */
-  peer: 'removed' | 'missing' | 'kept' | 'unknown';
+  /**
+   * `kept`/`unknown`: Change Guard put the hub back, so the site and its
+   * device stay. `expired`: its peer was already taken off when it expired.
+   */
+  peer: 'removed' | 'missing' | 'expired' | 'kept' | 'unknown';
   device_removed: boolean;
   guard?: RemoteSiteGuard;
   /** The peer is gone, but removing the site and its device in the manager failed. */
